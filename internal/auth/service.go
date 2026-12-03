@@ -1,0 +1,275 @@
+package auth
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"musicapp/internal/platform/mailer"
+)
+
+var (
+	ErrInvalidEmail = errors.New("invalid email")
+	ErrRateLimited  = errors.New("too many requests")
+	ErrInvalidCode  = errors.New("invalid or expired code")
+	ErrUnverified   = errors.New("email not verified by provider")
+	ErrUnauthorized = errors.New("unauthorized")
+)
+
+type User struct {
+	ID          int64   `json:"id"`
+	Email       string  `json:"email"`
+	DisplayName *string `json:"display_name"`
+}
+
+type Service struct {
+	db     *pgxpool.Pool
+	mail   mailer.Mailer
+	secret []byte
+}
+
+func NewService(db *pgxpool.Pool, m mailer.Mailer, secret string) *Service {
+	return &Service{db: db, mail: m, secret: []byte(secret)}
+}
+
+// ---------- email code ----------
+
+func (s *Service) StartEmail(ctx context.Context, email string) error {
+	email = normalizeEmail(email)
+	if len(email) < 3 || len(email) > 254 || !strings.Contains(email, "@") {
+		return ErrInvalidEmail
+	}
+
+	var recent int
+	err := s.db.QueryRow(ctx,
+		`SELECT count(*) FROM login_tokens
+		 WHERE email=$1 AND created_at > now() - interval '1 hour'`, email).Scan(&recent)
+	if err != nil {
+		return err
+	}
+	if recent >= 5 {
+		return ErrRateLimited
+	}
+
+	code, err := randomCode()
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	// only the newest code is valid
+	if _, err := tx.Exec(ctx,
+		`UPDATE login_tokens SET consumed_at=now()
+		 WHERE email=$1 AND consumed_at IS NULL`, email); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO login_tokens (email, token_hash, expires_at)
+		 VALUES ($1, $2, now() + interval '10 minutes')`,
+		email, s.codeHash(email, code)); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	return s.mail.Send(ctx, email, "Your login code",
+		"Your code is "+code+". It expires in 10 minutes.")
+}
+
+func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string) (string, User, error) {
+	email = normalizeEmail(email)
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return "", User{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var id int64
+	var stored string
+	var attempts int
+	err = tx.QueryRow(ctx,
+		`SELECT id, token_hash, attempts FROM login_tokens
+		 WHERE email=$1 AND consumed_at IS NULL AND expires_at > now()
+		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email).Scan(&id, &stored, &attempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", User{}, ErrInvalidCode
+	}
+	if err != nil {
+		return "", User{}, err
+	}
+	if attempts >= 5 {
+		return "", User{}, ErrInvalidCode
+	}
+
+	if !hmac.Equal([]byte(stored), []byte(s.codeHash(email, strings.TrimSpace(code)))) {
+		// persist the failed attempt, then report failure
+		if _, err := tx.Exec(ctx,
+			`UPDATE login_tokens SET attempts=attempts+1 WHERE id=$1`, id); err != nil {
+			return "", User{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return "", User{}, err
+		}
+		return "", User{}, ErrInvalidCode
+	}
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE login_tokens SET consumed_at=now() WHERE id=$1`, id); err != nil {
+		return "", User{}, err
+	}
+
+	token, user, err := s.loginTx(ctx, tx, "email", email, email, true, "", ua)
+	if err != nil {
+		return "", User{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", User{}, err
+	}
+	return token, user, nil
+}
+
+// ---------- shared by every login method ----------
+
+// LoginWithProvider is used by Google (and later Apple).
+func (s *Service) LoginWithProvider(ctx context.Context, provider, providerID, email string,
+	emailVerified bool, name, ua string) (string, User, error) {
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return "", User{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	token, user, err := s.loginTx(ctx, tx, provider, providerID, normalizeEmail(email), emailVerified, name, ua)
+	if err != nil {
+		return "", User{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", User{}, err
+	}
+	return token, user, nil
+}
+
+// loginTx is the signInOrRegister function from the design.
+func (s *Service) loginTx(ctx context.Context, tx pgx.Tx, provider, providerID, email string,
+	emailVerified bool, name, ua string) (string, User, error) {
+
+	var userID int64
+	err := tx.QueryRow(ctx,
+		`SELECT user_id FROM auth_identities WHERE provider=$1 AND provider_user_id=$2`,
+		provider, providerID).Scan(&userID)
+
+	switch {
+	case err == nil:
+		// known identity: just log in
+
+	case errors.Is(err, pgx.ErrNoRows):
+		if !emailVerified || email == "" {
+			return "", User{}, ErrUnverified
+		}
+		// find-or-create the user by email, then link this identity
+		err = tx.QueryRow(ctx,
+			`INSERT INTO users (email, display_name, email_verified_at)
+			 VALUES ($1, NULLIF($2,''), now())
+			 ON CONFLICT (email) DO UPDATE
+			   SET email_verified_at = COALESCE(users.email_verified_at, now())
+			 RETURNING id`, email, name).Scan(&userID)
+		if err != nil {
+			return "", User{}, err
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO auth_identities (user_id, provider, provider_user_id)
+			 VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+			userID, provider, providerID); err != nil {
+			return "", User{}, err
+		}
+
+	default:
+		return "", User{}, err
+	}
+
+	var u User
+	err = tx.QueryRow(ctx,
+		`UPDATE users SET last_login_at=now() WHERE id=$1
+		 RETURNING id, email, display_name`, userID).Scan(&u.ID, &u.Email, &u.DisplayName)
+	if err != nil {
+		return "", User{}, err
+	}
+
+	token, err := newSession(ctx, tx, userID, ua)
+	return token, u, err
+}
+
+// ---------- sessions ----------
+
+func newSession(ctx context.Context, tx pgx.Tx, userID int64, ua string) (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	raw := base64.RawURLEncoding.EncodeToString(b)
+	_, err := tx.Exec(ctx,
+		`INSERT INTO sessions (user_id, token_hash, user_agent, expires_at)
+		 VALUES ($1,$2,$3, now() + interval '60 days')`,
+		userID, tokenHash(raw), ua)
+	return raw, err
+}
+
+func (s *Service) UserByToken(ctx context.Context, raw string) (User, error) {
+	var u User
+	err := s.db.QueryRow(ctx,
+		`SELECT u.id, u.email, u.display_name
+		 FROM sessions s JOIN users u ON u.id = s.user_id
+		 WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at > now()`,
+		tokenHash(raw)).Scan(&u.ID, &u.Email, &u.DisplayName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrUnauthorized
+	}
+	return u, err
+}
+
+func (s *Service) Logout(ctx context.Context, raw string) error {
+	_, err := s.db.Exec(ctx,
+		`UPDATE sessions SET revoked_at=now() WHERE token_hash=$1`, tokenHash(raw))
+	return err
+}
+
+// ---------- helpers ----------
+
+func normalizeEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+func randomCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func (s *Service) codeHash(email, code string) string {
+	m := hmac.New(sha256.New, s.secret)
+	m.Write([]byte(email + ":" + code))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func tokenHash(t string) string {
+	h := sha256.Sum256([]byte(t))
+	return hex.EncodeToString(h[:])
+}
