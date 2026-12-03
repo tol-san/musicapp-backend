@@ -25,13 +25,46 @@ func main() {
 	}
 	defer pool.Close()
 
-	authSvc := auth.NewService(pool, mailer.LogMailer{}, cfg.AuthSecret)
+	// Select email provider.
+	var emailSender mailer.Mailer
+
+	if cfg.SMTPHost != "" {
+		if cfg.SMTPFrom == "" {
+			log.Fatal("SMTP_FROM is required when SMTP_HOST is configured")
+		}
+
+		emailSender = mailer.SMTP{
+			Host: cfg.SMTPHost,
+			Port: cfg.SMTPPort,
+			User: cfg.SMTPUser,
+			Pass: cfg.SMTPPass,
+			From: cfg.SMTPFrom,
+		}
+
+		slog.Info("using SMTP mailer", "host", cfg.SMTPHost, "port", cfg.SMTPPort)
+	} else {
+		emailSender = mailer.LogMailer{}
+
+		slog.Info("using log mailer")
+	}
+
+	authSvc := auth.NewService(pool, emailSender, cfg.AuthSecret)
 
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, middleware.Logger, middleware.Recoverer)
-	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+
+	r.Use(
+		middleware.RequestID,
+		middleware.Logger,
+		middleware.Recoverer,
+	)
+
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("ok"))
+	})
+
 	auth.NewHandler(authSvc).Routes(r)
 
 	slog.Info("api listening", "addr", cfg.Addr)
+
 	log.Fatal(http.ListenAndServe(cfg.Addr, r))
 }
