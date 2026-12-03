@@ -9,6 +9,9 @@ up:
 down:
 	docker compose -f deploy/compose.yaml down
 
+ps:
+	docker compose -f deploy/compose.yaml ps
+
 migrate:
 	goose -dir migrations postgres "$(DATABASE_URL)" up
 

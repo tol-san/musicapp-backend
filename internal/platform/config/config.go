@@ -3,14 +3,16 @@ package config
 import (
 	"log"
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
 
 type Config struct {
-	Addr        string
-	DatabaseURL string
-	AuthSecret  string
+	Addr            string
+	DatabaseURL     string
+	AuthSecret      string
+	GoogleClientIDs []string
 
 	SMTPHost string
 	SMTPPort string
@@ -23,9 +25,10 @@ func Load() Config {
 	_ = godotenv.Load()
 
 	return Config{
-		Addr:        get("ADDR", ":8080"),
-		DatabaseURL: must("DATABASE_URL"),
-		AuthSecret:  must("AUTH_SECRET"),
+		Addr:            get("ADDR", ":8080"),
+		DatabaseURL:     must("DATABASE_URL"),
+		AuthSecret:      must("AUTH_SECRET"),
+		GoogleClientIDs: splitCSV(must("GOOGLE_CLIENT_IDS")),
 
 		SMTPHost: get("SMTP_HOST", ""),
 		SMTPPort: get("SMTP_PORT", "587"),
@@ -48,4 +51,17 @@ func must(k string) string {
 		log.Fatalf("missing env var %s", k)
 	}
 	return v
+}
+
+func splitCSV(value string) []string {
+	var result []string
+
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			result = append(result, item)
+		}
+	}
+
+	return result
 }
