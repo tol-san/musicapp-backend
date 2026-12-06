@@ -83,7 +83,7 @@ func main() {
 	if err != nil {
 		log.Fatal("init storage: ", err)
 	}
-	mediaSvc := media.NewService(store, cfg.OriginalsBucket)
+	mediaSvc := media.NewService(store, cfg.OriginalsBucket, pool)
 
 	// Initialize HTTP router
 	r := chi.NewRouter()
