@@ -1,7 +1,7 @@
 -include .env
 export
 
-.PHONY: up down migrate migrate-down status run-api
+.PHONY: up down migrate migrate-down migrate-river status run-api run-worker
 
 up:
 	docker compose -f deploy/compose.yaml up -d
@@ -18,8 +18,14 @@ migrate:
 migrate-down:
 	goose -dir migrations postgres "$(DATABASE_URL)" down
 
+migrate-river:
+	go run ./cmd/river-migrate
+
 status:
 	goose -dir migrations postgres "$(DATABASE_URL)" status
 
 run-api:
 	go run ./cmd/api
+
+run-worker:
+	go run ./cmd/worker

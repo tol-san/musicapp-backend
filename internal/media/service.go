@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
 	"musicapp/internal/platform/storage"
 )
@@ -47,10 +49,11 @@ type Service struct {
 	store           *storage.Client
 	originalsBucket string
 	db              *pgxpool.Pool
+	queue           *river.Client[pgx.Tx]
 }
 
-func NewService(store *storage.Client, originalsBucket string, db *pgxpool.Pool) *Service {
-	return &Service{store: store, originalsBucket: originalsBucket, db: db}
+func NewService(store *storage.Client, originalsBucket string, db *pgxpool.Pool, queue *river.Client[pgx.Tx]) *Service {
+	return &Service{store: store, originalsBucket: originalsBucket, db: db, queue: queue}
 }
 
 type UploadTicket struct {
@@ -169,6 +172,10 @@ func (s *Service) CreateTrack(ctx context.Context, in CreateTrackInput) (Track, 
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO track_artists (track_id, artist_id, role) VALUES ($1, $2, 'main')`,
 		t.ID, in.ArtistID); err != nil {
+		return Track{}, err
+	}
+
+	if _, err := s.queue.InsertTx(ctx, tx, TranscodeTrackArgs{TrackID: t.ID}, nil); err != nil {
 		return Track{}, err
 	}
 

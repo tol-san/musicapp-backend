@@ -19,6 +19,7 @@ import (
 	"musicapp/internal/platform/config"
 	"musicapp/internal/platform/db"
 	"musicapp/internal/platform/mailer"
+	"musicapp/internal/platform/queue"
 
 	"musicapp/internal/media"
 	"musicapp/internal/platform/storage"
@@ -83,7 +84,17 @@ func main() {
 	if err != nil {
 		log.Fatal("init storage: ", err)
 	}
-	mediaSvc := media.NewService(store, cfg.OriginalsBucket, pool)
+	if err := store.EnsureBucket(ctx, cfg.OriginalsBucket); err != nil {
+		log.Fatal("ensure originals bucket: ", err)
+	}
+	if err := store.EnsureBucket(ctx, cfg.MediaBucket); err != nil {
+		log.Fatal("ensure media bucket: ", err)
+	}
+	riverClient, err := queue.NewInsertOnly(ctx, pool)
+	if err != nil {
+		log.Fatal("initialize queue: ", err)
+	}
+	mediaSvc := media.NewService(store, cfg.OriginalsBucket, pool, riverClient)
 
 	// Initialize HTTP router
 	r := chi.NewRouter()

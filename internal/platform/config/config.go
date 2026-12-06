@@ -26,6 +26,7 @@ type Config struct {
 	R2SecretKey     string
 	R2Region        string
 	OriginalsBucket string
+	MediaBucket     string
 }
 
 func Load() Config {
@@ -49,6 +50,7 @@ func Load() Config {
 		R2SecretKey:     must("R2_SECRET_KEY"),
 		R2Region:        get("R2_REGION", "auto"),
 		OriginalsBucket: must("R2_ORIGINALS_BUCKET"),
+		MediaBucket:     must("R2_MEDIA_BUCKET"),
 	}
 }
 
