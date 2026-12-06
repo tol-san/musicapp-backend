@@ -124,7 +124,7 @@ func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 
 	c, err := h.googleVerifier.Verify(r.Context(), in.IDToken)
 	if err != nil {
-		slog.Warn("google verify failed", "err", err) 
+		slog.Warn("google verify failed", "err", err)
 		httpx.Error(w, 401, "invalid google token")
 		return
 	}

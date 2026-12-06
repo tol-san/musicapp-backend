@@ -2,6 +2,7 @@ package mailer
 
 import (
 	"context"
+	"net/mail"
 	"net/smtp"
 )
 
@@ -13,8 +14,13 @@ type SMTP struct {
 	From string
 }
 
-func (m SMTP) Send(_ context.Context, to, subject, body string) error {
-	msg := "From: " + m.From + "\r\n" +
+func (m SMTP) Send(ctx context.Context, to, subject, body string) error {
+	sender, err := mail.ParseAddress(m.From)
+	if err != nil {
+		return err
+	}
+
+	msg := "From: " + sender.String() + "\r\n" +
 		"To: " + to + "\r\n" +
 		"Subject: " + subject + "\r\n" +
 		"\r\n" + body
@@ -28,7 +34,7 @@ func (m SMTP) Send(_ context.Context, to, subject, body string) error {
 	return smtp.SendMail(
 		m.Host+":"+m.Port,
 		auth,
-		m.From,
+		sender.Address,
 		[]string{to},
 		[]byte(msg),
 	)

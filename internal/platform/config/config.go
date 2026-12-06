@@ -19,6 +19,13 @@ type Config struct {
 	SMTPUser string
 	SMTPPass string
 	SMTPFrom string
+
+	AdminEmails     []string
+	R2Endpoint      string
+	R2AccessKey     string
+	R2SecretKey     string
+	R2Region        string
+	OriginalsBucket string
 }
 
 func Load() Config {
@@ -35,6 +42,13 @@ func Load() Config {
 		SMTPUser: get("SMTP_USER", ""),
 		SMTPPass: get("SMTP_PASS", ""),
 		SMTPFrom: get("SMTP_FROM", ""),
+
+		AdminEmails:     splitCSV(get("ADMIN_EMAILS", "")),
+		R2Endpoint:      must("R2_ENDPOINT"),
+		R2AccessKey:     must("R2_ACCESS_KEY"),
+		R2SecretKey:     must("R2_SECRET_KEY"),
+		R2Region:        get("R2_REGION", "auto"),
+		OriginalsBucket: must("R2_ORIGINALS_BUCKET"),
 	}
 }
 

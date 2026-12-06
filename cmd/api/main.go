@@ -19,6 +19,9 @@ import (
 	"musicapp/internal/platform/config"
 	"musicapp/internal/platform/db"
 	"musicapp/internal/platform/mailer"
+
+	"musicapp/internal/media"
+	"musicapp/internal/platform/storage"
 )
 
 func main() {
@@ -71,6 +74,17 @@ func main() {
 	// Initialize authentication service
 	authSvc := auth.NewService(pool, emailSender, cfg.AuthSecret)
 
+	store, err := storage.New(ctx, storage.Config{
+		Endpoint:  cfg.R2Endpoint,
+		AccessKey: cfg.R2AccessKey,
+		SecretKey: cfg.R2SecretKey,
+		Region:    cfg.R2Region,
+	})
+	if err != nil {
+		log.Fatal("init storage: ", err)
+	}
+	mediaSvc := media.NewService(store, cfg.OriginalsBucket)
+
 	// Initialize HTTP router
 	r := chi.NewRouter()
 
@@ -85,7 +99,13 @@ func main() {
 	})
 
 	// Register authentication routes
-	auth.NewHandler(authSvc, googleVerifier).Routes(r)
+	authH := auth.NewHandler(authSvc, googleVerifier)
+	authH.Routes(r)
+
+	r.Group(func(r chi.Router) {
+		r.Use(authH.RequireAuth, auth.RequireAdmin(cfg.AdminEmails))
+		media.NewHandler(mediaSvc).Routes(r)
+	})
 
 	// Start API server
 	slog.Info("api listening", "addr", cfg.Addr)
