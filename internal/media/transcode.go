@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -29,6 +30,10 @@ type TranscodeTrackWorker struct {
 	Store           *storage.Client
 	OriginalsBucket string
 	MediaBucket     string
+}
+
+func (w *TranscodeTrackWorker) Timeout(*river.Job[TranscodeTrackArgs]) time.Duration {
+	return 15 * time.Minute
 }
 
 func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[TranscodeTrackArgs]) error {
@@ -73,8 +78,9 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 
 	duration, err := probeDuration(originalPath)
 	if err != nil {
+		slog.Error("probe failed", "track_id", trackID, "err", err)
 		markFailed()
-		return nil
+		return river.JobCancel(err)
 	}
 
 	outputDir := filepath.Join(dir, "hls")
@@ -83,6 +89,7 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 		return err
 	}
 	if err := transcodeHLS(originalPath, outputDir); err != nil {
+		slog.Error("transcode failed", "track_id", trackID, "err", err)
 		markFailed()
 		return err
 	}
@@ -110,10 +117,13 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 			contentType = "application/vnd.apple.mpegurl"
 		case ".aac":
 			contentType = "audio/aac"
+		case ".ts":
+			contentType = "video/mp2t"
 		}
 		return w.Store.Upload(ctx, w.MediaBucket, key, contentType, data)
 	})
 	if err != nil {
+		slog.Error("transcode failed", "track_id", trackID, "err", err)
 		markFailed()
 		return err
 	}
@@ -160,17 +170,24 @@ func probeDuration(path string) (int, error) {
 }
 
 func transcodeHLS(input, output string) error {
+	for _, variant := range []string{"64k", "128k", "256k"} {
+		if err := os.MkdirAll(filepath.Join(output, variant), 0o700); err != nil {
+			return fmt.Errorf("create variant directory: %w", err)
+		}
+	}
+
 	cmd := exec.Command("ffmpeg", "-y",
 		"-i", input,
-		"-filter_complex", "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,split=3[a64][a128][a256]",
+		"-filter_complex", "[0:a:0]asplit=3[a64][a128][a256]",
 		"-map", "[a64]", "-map", "[a128]", "-map", "[a256]",
 		"-c:a", "aac",
 		"-b:a:0", "64k", "-b:a:1", "128k", "-b:a:2", "256k",
+		"-ar", "48000",
 		"-ac", "2",
 		"-var_stream_map", "a:0,name:64k a:1,name:128k a:2,name:256k",
 		"-hls_time", "6",
 		"-hls_playlist_type", "vod",
-		"-hls_segment_filename", filepath.Join(output, "%v", "segment_%03d.aac"),
+		"-hls_segment_filename", filepath.Join(output, "%v", "segment_%03d.ts"),
 		"-master_pl_name", "master.m3u8",
 		filepath.Join(output, "%v", "index.m3u8"),
 	)
