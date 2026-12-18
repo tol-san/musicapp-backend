@@ -23,6 +23,7 @@ import (
 
 	"musicapp/internal/media"
 	"musicapp/internal/platform/storage"
+	"musicapp/internal/search"
 )
 
 func main() {
@@ -112,6 +113,8 @@ func main() {
 	// Register authentication routes
 	authH := auth.NewHandler(authSvc, googleVerifier)
 	authH.Routes(r)
+
+	search.NewHandler(search.NewService(pool)).Routes(r, authH.RequireAuth)
 
 	r.Group(func(r chi.Router) {
 		r.Use(authH.RequireAuth, auth.RequireAdmin(cfg.AdminEmails))

@@ -1,4 +1,4 @@
-
+.env.production
 .env
 env.prod.yaml
 deploy/worker-vm/worker.env
