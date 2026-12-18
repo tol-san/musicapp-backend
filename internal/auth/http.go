@@ -26,8 +26,11 @@ func NewHandler(s *Service, google *GoogleVerifier) *Handler {
 
 func (h *Handler) Routes(r chi.Router) {
 	// Email authentication
-	r.Post("/auth/email/start", h.emailStart)
-	r.Post("/auth/email/verify", h.emailVerify)
+	r.Post("/auth/email/start", h.emailStart(false))
+	r.Post("/auth/signup/start", h.emailStart(true))
+	r.Post("/auth/signup/verify", h.emailVerify(true))
+	r.Post("/auth/signup/finish", h.finishSignup)
+	r.Post("/auth/email/verify", h.emailVerify(false))
 
 	// Google authentication
 	r.Post("/auth/google", h.google)
@@ -39,62 +42,71 @@ func (h *Handler) Routes(r chi.Router) {
 	})
 }
 
-func (h *Handler) emailStart(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Email string `json:"email"`
+func (h *Handler) emailStart(signup bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Email string `json:"email"`
+		}
+
+		if httpx.Decode(r, &in) != nil {
+			httpx.Error(w, 400, "bad request")
+			return
+		}
+
+		switch err := h.svc.StartEmail(r.Context(), in.Email, signup); {
+		case err == nil:
+			httpx.JSON(w, 202, map[string]bool{"ok": true})
+		case errors.Is(err, ErrInvalidEmail):
+			httpx.Error(w, 400, "invalid email")
+		case errors.Is(err, ErrRateLimited):
+			httpx.Error(w, 429, "too many requests, try later")
+		default:
+			slog.Error("email start", "err", err)
+			httpx.Error(w, 500, "internal error")
+		}
 	}
 
-	if httpx.Decode(r, &in) != nil {
-		httpx.Error(w, 400, "bad request")
-		return
-	}
-
-	switch err := h.svc.StartEmail(r.Context(), in.Email); {
-	case err == nil:
-		httpx.JSON(w, 202, map[string]bool{"ok": true})
-	case errors.Is(err, ErrInvalidEmail):
-		httpx.Error(w, 400, "invalid email")
-	case errors.Is(err, ErrRateLimited):
-		httpx.Error(w, 429, "too many requests, try later")
-	default:
-		slog.Error("email start", "err", err)
-		httpx.Error(w, 500, "internal error")
-	}
 }
+func (h *Handler) emailVerify(signup bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Email string `json:"email"`
+			Code  string `json:"code"`
+		}
 
-func (h *Handler) emailVerify(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Email string `json:"email"`
-		Code  string `json:"code"`
+		if httpx.Decode(r, &in) != nil {
+			httpx.Error(w, 400, "bad request")
+			return
+		}
+
+		token, user, err := h.svc.VerifyEmail(
+			r.Context(),
+			in.Email,
+			in.Code,
+			r.UserAgent(), signup,
+		)
+
+		if errors.Is(err, ErrInvalidCode) {
+			httpx.Error(w, 401, "invalid or expired code")
+			return
+		}
+
+		if err != nil {
+			slog.Error("email verify", "err", err)
+			httpx.Error(w, 500, "internal error")
+			return
+		}
+
+		if signup {
+			httpx.JSON(w, 200, map[string]string{"grant": token})
+			return
+		}
+		httpx.JSON(w, 200, map[string]any{
+			"token": token,
+			"user":  user,
+		})
 	}
 
-	if httpx.Decode(r, &in) != nil {
-		httpx.Error(w, 400, "bad request")
-		return
-	}
-
-	token, user, err := h.svc.VerifyEmail(
-		r.Context(),
-		in.Email,
-		in.Code,
-		r.UserAgent(),
-	)
-
-	if errors.Is(err, ErrInvalidCode) {
-		httpx.Error(w, 401, "invalid or expired code")
-		return
-	}
-
-	if err != nil {
-		slog.Error("email verify", "err", err)
-		httpx.Error(w, 500, "internal error")
-		return
-	}
-
-	httpx.JSON(w, 200, map[string]any{
-		"token": token,
-		"user":  user,
-	})
 }
 
 // ---------- Google authentication ----------

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 
@@ -44,7 +45,7 @@ func NewService(db *pgxpool.Pool, m mailer.Mailer, secret string) *Service {
 
 // ---------- email code ----------
 
-func (s *Service) StartEmail(ctx context.Context, email string) error {
+func (s *Service) StartEmail(ctx context.Context, email string, signup bool) error {
 	email = normalizeEmail(email)
 	if len(email) < 3 || len(email) > 254 || !strings.Contains(email, "@") {
 		return ErrInvalidEmail
@@ -61,7 +62,7 @@ func (s *Service) StartEmail(ctx context.Context, email string) error {
 		return ErrRateLimited
 	}
 
-	code, err := randomCode()
+	code, err := randomCode(signup)
 	if err != nil {
 		return err
 	}
@@ -79,20 +80,20 @@ func (s *Service) StartEmail(ctx context.Context, email string) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO login_tokens (email, token_hash, expires_at)
-		 VALUES ($1, $2, now() + interval '10 minutes')`,
-		email, s.codeHash(email, code)); err != nil {
+		`INSERT INTO login_tokens (email, token_hash, expires_at, signup)
+		 VALUES ($1, $2, now() + interval '10 minutes', $3)`,
+		email, s.codeHash(email, code), signup); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 
-	return s.mail.Send(ctx, email, "Your login code",
+	return s.mail.Send(ctx, email, "Your verification code",
 		"Your code is "+code+". It expires in 10 minutes.")
 }
 
-func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string) (string, User, error) {
+func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, signup bool) (string, User, error) {
 	email = normalizeEmail(email)
 
 	tx, err := s.db.Begin(ctx)
@@ -106,8 +107,8 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string) (stri
 	var attempts int
 	err = tx.QueryRow(ctx,
 		`SELECT id, token_hash, attempts FROM login_tokens
-		 WHERE email=$1 AND consumed_at IS NULL AND expires_at > now()
-		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email).Scan(&id, &stored, &attempts)
+		 WHERE email=$1 AND signup=$2 AND consumed_at IS NULL AND expires_at > now()
+		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, signup).Scan(&id, &stored, &attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", User{}, ErrInvalidCode
 	}
@@ -135,6 +136,14 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string) (stri
 		return "", User{}, err
 	}
 
+	// Signup grants only authorize account creation, never access to an existing account.
+	if signup {
+		grant := rand.Text()
+		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET signup_grant=$1, expires_at=now()+interval '15 minutes' WHERE id=$2`, tokenHash(grant), id); err != nil {
+			return "", User{}, err
+		}
+		return grant, User{}, tx.Commit(ctx)
+	}
 	token, user, err := s.loginTx(ctx, tx, "email", email, email, true, "", ua)
 	if err != nil {
 		return "", User{}, err
@@ -255,12 +264,16 @@ func (s *Service) Logout(ctx context.Context, raw string) error {
 
 func normalizeEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
-func randomCode() (string, error) {
-	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+func randomCode(signup bool) (string, error) {
+	digits := 6
+	if signup {
+		digits = 4
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(math.Pow10(digits))))
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%06d", n.Int64()), nil
+	return fmt.Sprintf("%0*d", digits, n.Int64()), nil
 }
 
 func (s *Service) codeHash(email, code string) string {
