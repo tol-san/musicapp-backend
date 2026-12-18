@@ -5,7 +5,17 @@ const encoder = new TextEncoder();
 export default {
   async fetch(request, env) {
     if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405 });
-    const match = pathRE.exec(new URL(request.url).pathname);
+    const path = new URL(request.url).pathname;
+    if (/^\/artwork\/[A-Z2-7]{26}\.jpg$/.test(path)) {
+      const head = request.method === "HEAD";
+      const image = await env.MEDIA[head ? "head" : "get"](path.slice(1));
+      if (!image) return new Response(null, { status: 404 });
+      return new Response(head ? null : image.body, { headers: {
+        "Content-Type": "image/jpeg", "Content-Length": String(image.size),
+        "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff",
+      } });
+    }
+    const match = pathRE.exec(path);
     if (!match || !env.MEDIA_SIGNING_SECRET || env.MEDIA_SIGNING_SECRET.length < 32) {
       return new Response(null, { status: 403 });
     }

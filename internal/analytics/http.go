@@ -28,6 +28,7 @@ type Handler struct {
 
 func (h Handler) Routes(r chi.Router) {
 	r.Post("/plays", h.play)
+	r.Get("/me/analytics", h.creator)
 	r.Get("/me/recently-played", h.history(true))
 	r.Get("/me/history", h.history(false))
 	r.Post("/reports", h.report)

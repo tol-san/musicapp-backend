@@ -15,6 +15,7 @@ import (
 type Service struct {
 	db    *pgxpool.Pool
 	cache *cache.Store
+	art   *ArtworkStore
 }
 
 func New(db *pgxpool.Pool) *Service { return &Service{db: db} }

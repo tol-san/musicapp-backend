@@ -140,7 +140,7 @@ func main() {
 	if !signer.Enabled() {
 		slog.Warn("streaming disabled until MEDIA_CDN_URL and MEDIA_SIGNING_SECRET are set")
 	}
-	cat := catalog.New(pool).WithCache(shared)
+	cat := catalog.New(pool).WithCache(shared).WithArtwork(store, cfg.MediaBucket, cfg.MediaCDNURL)
 	r.Group(func(r chi.Router) {
 		r.Use(authH.RequireAuth)
 		cat.Routes(r)

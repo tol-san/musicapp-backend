@@ -111,7 +111,6 @@ func (s *Service) artist(w http.ResponseWriter, r *http.Request) {
 	s.cached(w, r, fmt.Sprintf("artist:%d", artistID), func() (any, error) {
 		var page struct {
 			Artist
-			Image  *string `json:"image_url"`
 			Tracks []Track `json:"tracks"`
 		}
 		ctx := r.Context()

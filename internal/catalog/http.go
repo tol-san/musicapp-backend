@@ -19,10 +19,11 @@ import (
 var usernameRE = regexp.MustCompile("^[a-z0-9_]{3,32}$")
 
 type Artist struct {
-	ID       int64  `json:"id"`
-	Name     string `json:"name"`
-	Username string `json:"username"`
-	Bio      string `json:"bio"`
+	ID       int64   `json:"id"`
+	Name     string  `json:"name"`
+	Username string  `json:"username"`
+	Bio      string  `json:"bio"`
+	Image    *string `json:"image_url"`
 }
 
 func respond(w http.ResponseWriter, code int, v any, err error) {
@@ -46,6 +47,12 @@ func id(r *http.Request) int64 { v, _ := strconv.ParseInt(chi.URLParam(r, "id"),
 
 func (s *Service) Routes(r chi.Router) {
 	s.discoveryRoutes(r)
+	r.Patch("/me/artist", s.editArtist)
+	r.Patch("/tracks/{id}", s.editTrack)
+	r.Patch("/albums/{id}", s.editAlbum)
+	r.Delete("/albums/{id}", s.deleteAlbum)
+	r.Put("/me/artist/image", s.uploadArtwork(false))
+	r.Put("/albums/{id}/cover", s.uploadArtwork(true))
 	r.Post("/artists", s.createArtist)
 	r.Get("/me/artist", s.profile)
 	r.Post("/albums", s.createAlbum)
@@ -68,6 +75,7 @@ func (s *Service) createArtist(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, 400, "invalid profile")
 		return
 	}
+	a.Image = nil
 	a.Name = strings.TrimSpace(a.Name)
 	a.Username = strings.ToLower(strings.TrimSpace(a.Username))
 	if !usernameRE.MatchString(a.Username) || a.Name == "" || len(a.Name) > 120 || len(a.Bio) > 2000 {
@@ -85,13 +93,15 @@ func (s *Service) createArtist(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) profile(w http.ResponseWriter, r *http.Request) {
 	var a Artist
-	err := s.db.QueryRow(r.Context(), "SELECT id,name,username,coalesce(bio,'') FROM artists WHERE owner_id=$1", uid(r)).Scan(&a.ID, &a.Name, &a.Username, &a.Bio)
+	err := s.db.QueryRow(r.Context(), "SELECT id,name,username,coalesce(bio,''),image_url FROM artists WHERE owner_id=$1", uid(r)).Scan(&a.ID, &a.Name, &a.Username, &a.Bio, &a.Image)
 	respond(w, 200, a, err)
 }
 
 type Album struct {
-	ID    int64  `json:"id"`
-	Title string `json:"title"`
+	ID      int64   `json:"id"`
+	Title   string  `json:"title"`
+	Cover   *string `json:"cover_url"`
+	Release *string `json:"release_date"`
 }
 
 func (s *Service) createAlbum(w http.ResponseWriter, r *http.Request) {
@@ -101,12 +111,17 @@ func (s *Service) createAlbum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.Title = strings.TrimSpace(a.Title)
-	err := s.db.QueryRow(r.Context(), "INSERT INTO albums(artist_id,title) SELECT id,$2 FROM artists WHERE owner_id=$1 RETURNING id", uid(r), a.Title).Scan(&a.ID)
+	a.Cover = nil
+	if !validDate(a.Release) {
+		httpx.Error(w, 400, "invalid release date")
+		return
+	}
+	err := s.db.QueryRow(r.Context(), "INSERT INTO albums(artist_id,title,release_date) SELECT id,$2,$3::text::date FROM artists WHERE owner_id=$1 RETURNING id", uid(r), a.Title, a.Release).Scan(&a.ID)
 	respond(w, 201, a, err)
 }
 
 func (s *Service) albums(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(r.Context(), "SELECT al.id,al.title FROM albums al JOIN artists a ON a.id=al.artist_id WHERE a.owner_id=$1 ORDER BY al.id DESC", uid(r))
+	rows, err := s.db.Query(r.Context(), "SELECT al.id,al.title,al.cover_url,al.release_date::text FROM albums al JOIN artists a ON a.id=al.artist_id WHERE a.owner_id=$1 ORDER BY al.id DESC", uid(r))
 	if err != nil {
 		respond(w, 0, nil, err)
 		return

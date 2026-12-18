@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -29,12 +30,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	artwork := regexp.MustCompile(`^/artwork/[A-Z2-7]{26}\.jpg$`)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" && r.Method != "HEAD" {
 			w.WriteHeader(405)
 			return
 		}
 		key, ok := signer.VerifyPath(r.URL.Path)
+		if artwork.MatchString(r.URL.Path) {
+			key, ok = r.URL.Path[1:], true
+		}
 		if !ok {
 			w.WriteHeader(403)
 			return
@@ -49,7 +54,9 @@ func main() {
 			return
 		}
 		w.Header().Set("Cache-Control", "private, no-store")
-		if strings.HasSuffix(key, ".ts") {
+		if strings.HasSuffix(key, ".jpg") {
+			w.Header().Set("Content-Type", "image/jpeg")
+		} else if strings.HasSuffix(key, ".ts") {
 			w.Header().Set("Content-Type", "video/mp2t")
 		} else {
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")

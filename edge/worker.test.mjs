@@ -69,3 +69,13 @@ test("FFmpeg decodes generated HLS through the signed edge route", { skip: !proc
     server.close();
   }
 });
+
+test("public artwork cannot expose audio objects", async () => {
+  const url = "https://media.example/artwork/" + "A".repeat(26) + ".jpg";
+  const binding = { MEDIA: { get: async () => ({ body: "jpg", size: 3 }) } };
+  const image = await worker.fetch(new Request(url), binding);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("Content-Type"), "image/jpeg");
+  assert.equal((await worker.fetch(new Request(url + ".ts"), binding)).status, 403);
+  assert.equal((await worker.fetch(new Request("https://media.example/hls/1/master.m3u8"), binding)).status, 403);
+});

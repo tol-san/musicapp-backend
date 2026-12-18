@@ -132,3 +132,21 @@ Apply migration 10. These routes require a bearer session. All four list endpoin
 Follow and unfollow accept no body and are safe to retry. Track lists include only published, ready, nonremoved songs. Listening entries include the track summary, play_id, played_at and seconds_listened. They use the qualified plays stored by POST /plays. New releases include published_at.
 
 Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/social` against a disposable migrated PostgreSQL database.
+
+## Creator management
+
+These routes require a bearer session and use the current creator's profile. No additional migration is needed after migration 10. A missing or inaccessible resource returns 404.
+
+| Method and route | Request and result |
+|---|---|
+| PATCH /me/artist | Send any of `{"name":"Jay","username":"jaymusic","bio":"Singer"}`. Returns the profile. A duplicate username returns 409. |
+| PUT /me/artist/image | Send raw JPEG or PNG bytes. Returns image_url. |
+| PATCH /tracks/{id} | Send any of `{"title":"Night","description":"Live","album_id":3,"track_number":1}`. The album must belong to you. Set album_id to null to detach the track and clear its number. |
+| PATCH /albums/{id} | Send title or release_date in YYYY-MM-DD format, or both. A null release_date clears it. |
+| PUT /albums/{id}/cover | Send raw JPEG or PNG bytes. Returns cover_url. |
+| DELETE /albums/{id} | Returns 204. Tracks remain available as singles and retain their publication state, likes and plays. |
+| GET /me/analytics?days=30 | Returns aggregate and per-track plays, unique listeners and listening seconds for the last 1–365 days, default 30. Likes and followers are current totals. Removed tracks are excluded. |
+
+Use the image bytes as the PUT body, without multipart encoding. Artwork is public to anyone with its URL. The API accepts up to 5 MiB, 4096 pixels per side and 8 megapixels, then re-encodes as JPEG and stores it in the processed bucket. The limit is 20 artwork attempts per account per hour. Replacement and album deletion trigger best-effort cleanup of previous managed objects. Edge caches can retain images for up to an hour. Deploy the updated Worker for production artwork delivery. Audio remains on the signed HLS path.
+
+Run the creator integration test with CREATOR_TEST_DATABASE_URL and MEDIA_TEST_ENDPOINT set to disposable services as described in Verification.

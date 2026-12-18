@@ -1,0 +1,130 @@
+package catalog
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"musicapp/internal/platform/httpx"
+)
+
+// Nullable patch fields distinguish an omitted value from an explicit reset.
+type optional[T any] struct {
+	Set   bool
+	Value *T
+}
+
+func (o *optional[T]) UnmarshalJSON(b []byte) error {
+	o.Set = true
+	return json.Unmarshal(b, &o.Value)
+}
+func decodePatch(r *http.Request, v any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	d.DisallowUnknownFields()
+	return d.Decode(v) == nil && d.Decode(new(any)) == io.EOF
+}
+func validDate(date *string) bool {
+	if date == nil {
+		return true
+	}
+	_, err := time.Parse(time.DateOnly, *date)
+	return err == nil
+}
+func validText(v *string, max int) bool {
+	if v == nil {
+		return true
+	}
+	*v = strings.TrimSpace(*v)
+	return *v != "" && len(*v) <= max && !strings.ContainsRune(*v, 0)
+}
+func (s *Service) edited(w http.ResponseWriter, r *http.Request, data any, err error) {
+	if err == nil {
+		s.invalidate(r.Context())
+	}
+	respond(w, 200, data, err)
+}
+
+func (s *Service) editArtist(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Name, Username, Bio *string }
+	if !decodePatch(r, &in) || (in.Name == nil && in.Username == nil && in.Bio == nil) || !validText(in.Name, 120) || (in.Bio != nil && (len(*in.Bio) > 2000 || strings.ContainsRune(*in.Bio, 0))) {
+		httpx.Error(w, 400, "invalid artist profile")
+		return
+	}
+	if in.Username != nil {
+		*in.Username = strings.ToLower(strings.TrimSpace(*in.Username))
+		if !usernameRE.MatchString(*in.Username) {
+			httpx.Error(w, 400, "invalid username")
+			return
+		}
+	}
+	var a Artist
+	err := s.db.QueryRow(r.Context(), `UPDATE artists SET name=coalesce($2,name),username=coalesce($3,username),
+ bio=coalesce($4,bio) WHERE owner_id=$1 RETURNING id,name,username,coalesce(bio,''),image_url`,
+		uid(r), in.Name, in.Username, in.Bio).Scan(&a.ID, &a.Name, &a.Username, &a.Bio, &a.Image)
+	s.edited(w, r, a, err)
+}
+
+func (s *Service) editTrack(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title, Description *string
+		Album              optional[int64] `json:"album_id"`
+		Number             optional[int]   `json:"track_number"`
+	}
+	if !decodePatch(r, &in) || (in.Title == nil && in.Description == nil && !in.Album.Set && !in.Number.Set) ||
+		!validText(in.Title, 200) || (in.Description != nil && (len(*in.Description) > 4000 || strings.ContainsRune(*in.Description, 0))) ||
+		(in.Number.Value != nil && (*in.Number.Value < 1 || *in.Number.Value > 9999)) ||
+		(in.Album.Set && in.Album.Value == nil && in.Number.Value != nil) {
+		httpx.Error(w, 400, "invalid track metadata")
+		return
+	}
+	t, err := scanTrack(s.db.QueryRow(r.Context(), `UPDATE tracks SET
+ title=coalesce($3,title),description=coalesce($4,description),
+ album_id=CASE WHEN $5 THEN $6 ELSE album_id END,
+ track_number=CASE WHEN $7 THEN $8 WHEN $5 AND $6::bigint IS NULL THEN NULL ELSE track_number END
+ WHERE id=$1 AND owner_id=$2 AND removed_at IS NULL
+ AND ($6::bigint IS NULL OR EXISTS(SELECT FROM albums al JOIN artists a ON a.id=al.artist_id WHERE al.id=$6 AND a.owner_id=$2))
+ RETURNING `+fields, id(r), uid(r), in.Title, in.Description, in.Album.Set, in.Album.Value, in.Number.Set, in.Number.Value))
+	s.edited(w, r, t, err)
+}
+
+func (s *Service) editAlbum(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title   *string
+		Release optional[string] `json:"release_date"`
+	}
+	if !decodePatch(r, &in) || (in.Title == nil && !in.Release.Set) || !validText(in.Title, 200) || !validDate(in.Release.Value) {
+		httpx.Error(w, 400, "invalid album metadata")
+		return
+	}
+	var a Album
+	err := s.db.QueryRow(r.Context(), `UPDATE albums SET title=coalesce($3,title),
+ release_date=CASE WHEN $4 THEN $5::text::date ELSE release_date END
+ WHERE id=$1 AND artist_id=(SELECT id FROM artists WHERE owner_id=$2)
+ RETURNING id,title,cover_url,release_date::text`, id(r), uid(r), in.Title, in.Release.Set, in.Release.Value).Scan(&a.ID, &a.Title, &a.Cover, &a.Release)
+	s.edited(w, r, a, err)
+}
+
+func (s *Service) deleteAlbum(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var cover *string
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT cover_url FROM albums WHERE id=$1 AND artist_id=(SELECT id FROM artists WHERE owner_id=$2) FOR UPDATE`, id(r), uid(r)).Scan(&cover); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE tracks SET album_id=NULL,track_number=NULL WHERE album_id=$1", id(r)); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM albums WHERE id=$1", id(r))
+		return err
+	})
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	s.invalidate(ctx)
+	s.art.discard(ctx, cover)
+	w.WriteHeader(204)
+}
