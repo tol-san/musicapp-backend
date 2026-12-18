@@ -1,4 +1,7 @@
-.env.production
+.env.*
+!.env.example
+*.pem
+*.key
 .env
 env.prod.yaml
 deploy/worker-vm/worker.env

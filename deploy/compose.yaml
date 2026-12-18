@@ -1,95 +1,89 @@
 name: musicapp
 
+# Supply --env-file .env.production from the directory containing the env file.
+x-api-image: &api-image "${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/musicapp-api:${APP_VERSION:?Set APP_VERSION}"
+
+# Shared settings required by config.Load in both binaries.
+x-app-env: &app-env
+  DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+  AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
+  GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:?Set GOOGLE_CLIENT_IDS}
+  R2_ENDPOINT: ${R2_ENDPOINT:?Set R2_ENDPOINT}
+  R2_ACCESS_KEY: ${R2_ACCESS_KEY:?Set R2_ACCESS_KEY}
+  R2_SECRET_KEY: ${R2_SECRET_KEY:?Set R2_SECRET_KEY}
+  R2_REGION: ${R2_REGION:-auto}
+  R2_ORIGINALS_BUCKET: ${R2_ORIGINALS_BUCKET:?Set R2_ORIGINALS_BUCKET}
+  R2_MEDIA_BUCKET: ${R2_MEDIA_BUCKET:?Set R2_MEDIA_BUCKET}
+
 services:
-  # ==========================================
-  # PostgreSQL
-  # ==========================================
   postgres:
     image: postgres:16-alpine
     container_name: musicapp-postgres
     restart: unless-stopped
-
-    env_file:
-      - ../.env.production
-
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-music}
       POSTGRES_USER: ${POSTGRES_USER:-music}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
-
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U music -d music"]
-      interval: 10s
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
       start_period: 10s
+    networks: [backend]
 
-    networks:
-      - backend
+  migrate:
+    image: *api-image
+    container_name: musicapp-migrate
+    restart: "no"
+    entrypoint: ["/goose"]
+    command: ["-dir", "/migrations", "up"]
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: ${DATABASE_URL:?Set DATABASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
 
-  # ==========================================
-  # Music API
-  # ==========================================
   api:
+    image: *api-image
     container_name: musicapp-api
-
-    build:
-      context: ..
-      dockerfile: Dockerfile
-
     restart: unless-stopped
     init: true
-
-    env_file:
-      - ../.env.production
-
+    environment:
+      <<: *app-env
+      ADDR: ":8080"
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
     ports:
       - "127.0.0.1:8080:8080"
-
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks: [backend]
 
-    networks:
-      - backend
-
-  # ==========================================
-  # Music Worker
-  # ==========================================
   worker:
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/musicapp-worker:${APP_VERSION:?Set APP_VERSION}
     container_name: musicapp-worker
-
-    build:
-      context: ..
-      dockerfile: Dockerfile.worker
-
     restart: unless-stopped
     init: true
-
-    env_file:
-      - ../.env.production
-
+    environment: *app-env
     depends_on:
-      postgres:
-        condition: service_healthy
-
+      migrate:
+        condition: service_completed_successfully
     stop_grace_period: 2m
+    networks: [backend]
 
-    networks:
-      - backend
-
-# ==========================================
-# Persistent Storage
-# ==========================================
 volumes:
   pgdata:
 
-# ==========================================
-# Internal Network
-# ==========================================
 networks:
   backend:
     driver: bridge

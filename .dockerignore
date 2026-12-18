@@ -1,5 +1,8 @@
-.env
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/env.prod.yaml
 .git
 deploy
-env.prod.yaml
 *.md
