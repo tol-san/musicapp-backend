@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Installed alongside compose.yaml and .env.production in /opt/musicapp.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+env_file=.env.production
+unset APP_VERSION DOCKERHUB_USERNAME
+compose() { docker compose --env-file "$env_file" -f compose.yaml "$@"; }
+health() { curl -fsS --max-time 3 http://127.0.0.1:8080/health | grep -qx ok; }
+
+[[ $# == 1 ]] || { echo "Usage: $0 status | x.y.z" >&2; exit 2; }
+if [[ $1 == status ]]; then
+  compose ps -a
+  health
+  echo "API health OK"
+  exit 0
+fi
+version=$1
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected x.y.z" >&2; exit 2; }
+exec 9>.deploy.lock
+flock -n 9 || { echo "Another deployment is running" >&2; exit 1; }
+[[ $(grep -c '^APP_VERSION=' "$env_file") == 1 ]] || { echo "Expected one APP_VERSION setting" >&2; exit 1; }
+previous=$(sed -n 's/^APP_VERSION=//p' "$env_file")
+[[ $previous =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid current APP_VERSION" >&2; exit 1; }
+echo "Deploying $version (configured version $previous)"
+mkdir -p backups
+backup=$(mktemp -d "backups/$(date -u +%Y%m%dT%H%M%SZ)-$previous-XXXXXX")
+candidate=$(mktemp .env.deploy.XXXXXX)
+trap 'rm -f "$candidate"' EXIT
+sed "s/^APP_VERSION=.*/APP_VERSION=$version/" "$env_file" > "$candidate"
+env_file=$candidate
+compose config --quiet
+compose pull api worker
+
+echo "Backing up PostgreSQL to $backup"
+cp .env.production "$backup/.env.production"
+compose exec -T postgres sh -ec 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$backup/database.dump.partial"
+compose exec -T postgres pg_restore --list < "$backup/database.dump.partial" > /dev/null
+mv "$backup/database.dump.partial" "$backup/database.dump"
+
+# Compose runs Goose before starting either new service. Never downgrade the DB automatically.
+failed() {
+  echo "Deployment failed. Config still points to $previous. Containers or schema may have changed." >&2
+  echo "Inspect docker compose --env-file .env.production logs --tail=80 migrate api worker" >&2
+  echo "Backup: $backup. To reapply compatible previous images, run ./deploy.sh $previous" >&2
+}
+trap failed ERR
+compose up -d api worker
+ready() {
+  local service
+  for service in api worker; do
+    [[ $(docker inspect --format '{{.State.Status}} {{.Config.Image}}' "musicapp-$service") == "running "*/musicapp-"$service":"$version" ]] || return 1
+  done
+  health
+}
+for attempt in {1..30}; do
+  if ready && sleep 2 && ready; then
+    mv -T "$candidate" .env.production
+    trap - ERR
+    echo "Deployed $version. API health OK, worker running."
+    exit 0
+  fi
+  sleep 2
+done
+failed
+exit 1
