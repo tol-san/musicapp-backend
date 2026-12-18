@@ -11,11 +11,15 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/netip"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"musicapp/internal/analytics"
 	"musicapp/internal/auth"
+	"musicapp/internal/catalog"
+	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/config"
 	"musicapp/internal/platform/db"
 	"musicapp/internal/platform/mailer"
@@ -36,6 +40,17 @@ func main() {
 		log.Fatal(err)
 	}
 	defer pool.Close()
+	shared, err := cache.Open(ctx, cfg.RedisURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer shared.Client.Close()
+	if cfg.TrustedProxyCIDR != "" {
+		shared.TrustedProxy, err = netip.ParsePrefix(cfg.TrustedProxyCIDR)
+		if err != nil {
+			log.Fatal("invalid TRUSTED_PROXY_CIDR")
+		}
+	}
 
 	// Initialize Google token verifier
 	if len(cfg.GoogleClientIDs) == 0 {
@@ -74,7 +89,7 @@ func main() {
 	}
 
 	// Initialize authentication service
-	authSvc := auth.NewService(pool, emailSender, cfg.AuthSecret)
+	authSvc := auth.NewService(pool, emailSender, cfg.AuthSecret).WithCache(shared)
 
 	store, err := storage.New(ctx, storage.Config{
 		Endpoint:  cfg.R2Endpoint,
@@ -116,9 +131,23 @@ func main() {
 
 	search.NewHandler(search.NewService(pool)).Routes(r, authH.RequireAuth)
 
+	signer, err := media.NewSigner(cfg.MediaCDNURL, cfg.MediaSigningSecret)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !signer.Enabled() {
+		slog.Warn("streaming disabled until MEDIA_CDN_URL and MEDIA_SIGNING_SECRET are set")
+	}
+	cat := catalog.New(pool).WithCache(shared)
 	r.Group(func(r chi.Router) {
+		r.Use(authH.RequireAuth)
+		cat.Routes(r)
+		media.NewHandler(mediaSvc, signer).WithCache(shared).Routes(r)
+		analytics.Handler{DB: pool, Cache: shared}.Routes(r)
+	})
+	r.Route("/admin", func(r chi.Router) {
 		r.Use(authH.RequireAuth, auth.RequireAdmin(cfg.AdminEmails))
-		media.NewHandler(mediaSvc).Routes(r)
+		cat.AdminRoutes(r)
 	})
 
 	// Start API server

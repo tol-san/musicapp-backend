@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/mailer"
 )
 
@@ -40,6 +41,7 @@ type Service struct {
 	db     *pgxpool.Pool
 	mail   mailer.Mailer
 	secret []byte
+	cache  *cache.Store
 }
 
 func NewService(db *pgxpool.Pool, m mailer.Mailer, secret string) *Service {
@@ -48,9 +50,18 @@ func NewService(db *pgxpool.Pool, m mailer.Mailer, secret string) *Service {
 
 // ---------- email code ----------
 
+type emailPurpose int
+
+const (
+	emailLogin emailPurpose = iota
+	emailSignup
+	passwordReset
+)
+
 var signupEmailPattern = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
 
-func (s *Service) StartEmail(ctx context.Context, email string, signup bool) error {
+func (s *Service) StartEmail(ctx context.Context, email string, purpose emailPurpose) error {
+	signup := purpose == emailSignup
 	email = normalizeEmail(email)
 	if len(email) < 3 || len(email) > 254 || !strings.Contains(email, "@") {
 		return ErrInvalidEmail
@@ -69,6 +80,15 @@ func (s *Service) StartEmail(ctx context.Context, email string, signup bool) err
 		}
 	}
 
+	if purpose == passwordReset {
+		var exists bool
+		if err := s.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE email=$1 AND password_hash IS NOT NULL)", email).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+	}
 	var recent int
 	err := s.db.QueryRow(ctx,
 		`SELECT count(*) FROM login_tokens
@@ -80,7 +100,7 @@ func (s *Service) StartEmail(ctx context.Context, email string, signup bool) err
 		return ErrRateLimited
 	}
 
-	code, err := randomCode(signup)
+	code, err := randomCode(purpose)
 	if err != nil {
 		return err
 	}
@@ -91,6 +111,15 @@ func (s *Service) StartEmail(ctx context.Context, email string, signup bool) err
 	}
 	defer tx.Rollback(ctx)
 
+	// Serialize reset requests with verification so a resend invalidates any prior grant.
+	if purpose == passwordReset {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", email); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE login_tokens SET reset_grant=NULL WHERE email=$1 AND reset_grant IS NOT NULL", email); err != nil {
+			return err
+		}
+	}
 	// only the newest code is valid
 	if _, err := tx.Exec(ctx,
 		`UPDATE login_tokens SET consumed_at=now()
@@ -98,23 +127,29 @@ func (s *Service) StartEmail(ctx context.Context, email string, signup bool) err
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO login_tokens (email, token_hash, expires_at, signup)
-		 VALUES ($1, $2, now() + interval '10 minutes', $3)`,
-		email, s.codeHash(email, code), signup); err != nil {
+		`INSERT INTO login_tokens (email, token_hash, expires_at, signup, password_reset)
+		 VALUES ($1, $2, now() + interval '10 minutes', $3, $4)`,
+		email, s.codeHash(email, code), signup, purpose == passwordReset); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 
-	if err := s.mail.Send(ctx, email, "Your verification code",
-		"Your code is "+code+". It expires in 10 minutes."); err != nil {
+	subject := "Your verification code"
+	body := mailer.Body{Text: "Your code is " + code + ". It expires in 10 minutes."}
+	if purpose == passwordReset {
+		subject = "Reset your Noise 7 password"
+		body = mailer.PasswordReset(code)
+	}
+	if err := s.mail.Send(ctx, email, subject, body); err != nil {
 		return fmt.Errorf("%w: %w", ErrEmailDelivery, err)
 	}
 	return nil
 }
 
-func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, signup bool) (string, User, error) {
+func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, purpose emailPurpose, password string) (string, User, error) {
+	signup := purpose == emailSignup
 	email = normalizeEmail(email)
 
 	tx, err := s.db.Begin(ctx)
@@ -123,13 +158,18 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, signu
 	}
 	defer tx.Rollback(ctx)
 
+	if purpose == passwordReset {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", email); err != nil {
+			return "", User{}, err
+		}
+	}
 	var id int64
 	var stored string
 	var attempts int
 	err = tx.QueryRow(ctx,
 		`SELECT id, token_hash, attempts FROM login_tokens
-		 WHERE email=$1 AND signup=$2 AND consumed_at IS NULL AND expires_at > now()
-		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, signup).Scan(&id, &stored, &attempts)
+		 WHERE email=$1 AND signup=$2 AND password_reset=$3 AND consumed_at IS NULL AND expires_at > now()
+		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, signup, purpose == passwordReset).Scan(&id, &stored, &attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", User{}, ErrInvalidCode
 	}
@@ -161,6 +201,17 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, signu
 	if signup {
 		grant := rand.Text()
 		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET signup_grant=$1, expires_at=now()+interval '15 minutes' WHERE id=$2`, tokenHash(grant), id); err != nil {
+			return "", User{}, err
+		}
+		return grant, User{}, tx.Commit(ctx)
+	}
+	if purpose == passwordReset {
+		if password != "" {
+			// Older clients submit the code and new password together.
+			return s.changePassword(ctx, tx, email, password, ua)
+		}
+		grant := rand.Text()
+		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET reset_grant=$1, expires_at=now()+interval '10 minutes' WHERE id=$2`, tokenHash(grant), id); err != nil {
 			return "", User{}, err
 		}
 		return grant, User{}, tx.Commit(ctx)
@@ -262,32 +313,13 @@ func newSession(ctx context.Context, tx pgx.Tx, userID int64, ua string) (string
 	return raw, err
 }
 
-func (s *Service) UserByToken(ctx context.Context, raw string) (User, error) {
-	var u User
-	err := s.db.QueryRow(ctx,
-		`SELECT u.id, u.email, u.display_name
-		 FROM sessions s JOIN users u ON u.id = s.user_id
-		 WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at > now()`,
-		tokenHash(raw)).Scan(&u.ID, &u.Email, &u.DisplayName)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return User{}, ErrUnauthorized
-	}
-	return u, err
-}
-
-func (s *Service) Logout(ctx context.Context, raw string) error {
-	_, err := s.db.Exec(ctx,
-		`UPDATE sessions SET revoked_at=now() WHERE token_hash=$1`, tokenHash(raw))
-	return err
-}
-
 // ---------- helpers ----------
 
 func normalizeEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
-func randomCode(signup bool) (string, error) {
+func randomCode(purpose emailPurpose) (string, error) {
 	digits := 6
-	if signup {
+	if purpose == emailSignup || purpose == passwordReset {
 		digits = 4
 	}
 	n, err := rand.Int(rand.Reader, big.NewInt(int64(math.Pow10(digits))))

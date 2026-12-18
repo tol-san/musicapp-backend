@@ -5,7 +5,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -25,15 +27,23 @@ func NewHandler(s *Service, google *GoogleVerifier) *Handler {
 }
 
 func (h *Handler) Routes(r chi.Router) {
+	ip := h.svc.cache.ByIP
+	send := r.With(ip("send-code", 30, time.Hour))
+	verify := r.With(ip("verify-code", 60, 15*time.Minute))
+	r.Post("/auth/login", h.passwordLogin)
+	send.Post("/auth/password/start", h.emailStart(passwordReset))
+	verify.Post("/auth/password/verify", h.emailVerify(passwordReset))
+	verify.Post("/auth/password/reset", h.resetPassword)
+
 	// Email authentication
-	r.Post("/auth/email/start", h.emailStart(false))
-	r.Post("/auth/signup/start", h.emailStart(true))
-	r.Post("/auth/signup/verify", h.emailVerify(true))
-	r.Post("/auth/signup/finish", h.finishSignup)
-	r.Post("/auth/email/verify", h.emailVerify(false))
+	send.Post("/auth/email/start", h.emailStart(emailLogin))
+	send.With(ip("signup-start", 10, time.Hour)).Post("/auth/signup/start", h.emailStart(emailSignup))
+	verify.Post("/auth/signup/verify", h.emailVerify(emailSignup))
+	r.With(ip("signup-finish", 15, time.Hour)).Post("/auth/signup/finish", h.finishSignup)
+	verify.Post("/auth/email/verify", h.emailVerify(emailLogin))
 
 	// Google authentication
-	r.Post("/auth/google", h.google)
+	r.With(ip("google", 60, time.Hour)).Post("/auth/google", h.google)
 
 	r.Group(func(r chi.Router) {
 		r.Use(h.RequireAuth)
@@ -42,7 +52,7 @@ func (h *Handler) Routes(r chi.Router) {
 	})
 }
 
-func (h *Handler) emailStart(signup bool) http.HandlerFunc {
+func (h *Handler) emailStart(purpose emailPurpose) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Email string `json:"email"`
@@ -53,7 +63,14 @@ func (h *Handler) emailStart(signup bool) http.HandlerFunc {
 			return
 		}
 
-		switch err := h.svc.StartEmail(r.Context(), in.Email, signup); {
+		email := normalizeEmail(in.Email)
+		if purpose == passwordReset && !h.svc.cache.Allow(w, r, "reset-cooldown", email, 1, 30*time.Second) {
+			return
+		}
+		if !h.svc.cache.Allow(w, r, "email:"+strconv.Itoa(int(purpose)), email, 5, time.Hour) {
+			return
+		}
+		switch err := h.svc.StartEmail(r.Context(), in.Email, purpose); {
 		case err == nil:
 			httpx.JSON(w, 202, map[string]bool{"ok": true})
 		case errors.Is(err, ErrInvalidEmail):
@@ -72,46 +89,37 @@ func (h *Handler) emailStart(signup bool) http.HandlerFunc {
 	}
 
 }
-func (h *Handler) emailVerify(signup bool) http.HandlerFunc {
+func (h *Handler) emailVerify(purpose emailPurpose) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Email string `json:"email"`
 			Code  string `json:"code"`
 		}
-
-		if httpx.Decode(r, &in) != nil {
+		if httpx.Decode(r, &in) != nil || in.Email == "" || in.Code == "" {
 			httpx.Error(w, 400, "bad request")
 			return
 		}
-
-		token, user, err := h.svc.VerifyEmail(
-			r.Context(),
-			in.Email,
-			in.Code,
-			r.UserAgent(), signup,
-		)
-
-		if errors.Is(err, ErrInvalidCode) {
-			httpx.Error(w, 401, "invalid or expired code")
-			return
-		}
-
-		if err != nil {
-			slog.Error("email verify", "err", err)
-			httpx.Error(w, 500, "internal error")
-			return
-		}
-
-		if signup {
+		token, user, err := h.svc.VerifyEmail(r.Context(), in.Email, in.Code, r.UserAgent(), purpose, "")
+		if err == nil && purpose != emailLogin {
 			httpx.JSON(w, 200, map[string]string{"grant": token})
 			return
 		}
-		httpx.JSON(w, 200, map[string]any{
-			"token": token,
-			"user":  user,
-		})
+		writeEmailResult(w, token, user, err)
 	}
+}
 
+func writeEmailResult(w http.ResponseWriter, token string, user User, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidCode):
+		httpx.Error(w, 401, "invalid or expired code")
+	case errors.Is(err, errResetGrant):
+		httpx.Error(w, 401, "Reset expired. Request a new code.")
+	case err != nil:
+		slog.Error("email verification failed", "err", err)
+		httpx.Error(w, 500, "internal error")
+	default:
+		httpx.JSON(w, 200, map[string]any{"token": token, "user": user})
+	}
 }
 
 // ---------- Google authentication ----------
@@ -180,7 +188,10 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	_ = h.svc.Logout(r.Context(), bearer(r))
+	if err := h.svc.Logout(r.Context(), bearer(r)); err != nil {
+		httpx.Error(w, 503, "could not revoke session")
+		return
+	}
 	httpx.JSON(w, 200, map[string]bool{"ok": true})
 }
 

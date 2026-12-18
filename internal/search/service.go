@@ -57,8 +57,8 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 		  COALESCE((SELECT string_agg(a.name, ', ' ORDER BY (ta.role='main') DESC, a.name)
 		            FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
 		            WHERE ta.track_id = t.id), '') AS artists
-		FROM tracks t
-		WHERE t.status = 'ready' AND (
+		FROM published_tracks t
+		WHERE (
 		  t.title ILIKE $2 OR t.title % $1 OR EXISTS (
 		    SELECT 1 FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
 		    WHERE ta.track_id = t.id AND (a.name ILIKE $2 OR a.name % $1)))
@@ -107,7 +107,7 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	al, err := s.db.Query(ctx, `
 		SELECT al.id, al.title, ar.name, al.cover_url
 		FROM albums al JOIN artists ar ON ar.id = al.artist_id
-		WHERE al.title ILIKE $2 OR al.title % $1
+		WHERE (al.title ILIKE $2 OR al.title % $1) AND (ar.owner_id IS NULL OR EXISTS (SELECT FROM published_tracks WHERE album_id=al.id))
 		ORDER BY similarity(al.title, $1) DESC, al.id LIMIT $3`, q, like, limit)
 	if err != nil {
 		return res, err

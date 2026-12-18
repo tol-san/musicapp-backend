@@ -9,10 +9,12 @@ import (
 )
 
 type Config struct {
-	Addr            string
-	DatabaseURL     string
-	AuthSecret      string
-	GoogleClientIDs []string
+	Addr             string
+	DatabaseURL      string
+	RedisURL         string
+	TrustedProxyCIDR string
+	AuthSecret       string
+	GoogleClientIDs  []string
 
 	SMTPHost string
 	SMTPPort string
@@ -20,23 +22,27 @@ type Config struct {
 	SMTPPass string
 	SMTPFrom string
 
-	AdminEmails     []string
-	R2Endpoint      string
-	R2AccessKey     string
-	R2SecretKey     string
-	R2Region        string
-	OriginalsBucket string
-	MediaBucket     string
+	AdminEmails        []string
+	R2Endpoint         string
+	R2AccessKey        string
+	R2SecretKey        string
+	R2Region           string
+	OriginalsBucket    string
+	MediaBucket        string
+	MediaCDNURL        string
+	MediaSigningSecret string
 }
 
 func Load() Config {
 	_ = godotenv.Load()
 
 	return Config{
-		Addr:            get("ADDR", ":8080"),
-		DatabaseURL:     must("DATABASE_URL"),
-		AuthSecret:      must("AUTH_SECRET"),
-		GoogleClientIDs: splitCSV(must("GOOGLE_CLIENT_IDS")),
+		Addr:             get("ADDR", ":8080"),
+		DatabaseURL:      must("DATABASE_URL"),
+		TrustedProxyCIDR: os.Getenv("TRUSTED_PROXY_CIDR"),
+		RedisURL:         get("REDIS_URL", "redis://127.0.0.1:6379/0"),
+		AuthSecret:       must("AUTH_SECRET"),
+		GoogleClientIDs:  splitCSV(must("GOOGLE_CLIENT_IDS")),
 
 		SMTPHost: get("SMTP_HOST", ""),
 		SMTPPort: get("SMTP_PORT", "587"),
@@ -44,13 +50,15 @@ func Load() Config {
 		SMTPPass: get("SMTP_PASS", ""),
 		SMTPFrom: get("SMTP_FROM", ""),
 
-		AdminEmails:     splitCSV(get("ADMIN_EMAILS", "")),
-		R2Endpoint:      must("R2_ENDPOINT"),
-		R2AccessKey:     must("R2_ACCESS_KEY"),
-		R2SecretKey:     must("R2_SECRET_KEY"),
-		R2Region:        get("R2_REGION", "auto"),
-		OriginalsBucket: must("R2_ORIGINALS_BUCKET"),
-		MediaBucket:     must("R2_MEDIA_BUCKET"),
+		AdminEmails:        splitCSV(get("ADMIN_EMAILS", "")),
+		R2Endpoint:         must("R2_ENDPOINT"),
+		R2AccessKey:        must("R2_ACCESS_KEY"),
+		R2SecretKey:        must("R2_SECRET_KEY"),
+		R2Region:           get("R2_REGION", "auto"),
+		OriginalsBucket:    must("R2_ORIGINALS_BUCKET"),
+		MediaBucket:        must("R2_MEDIA_BUCKET"),
+		MediaCDNURL:        os.Getenv("MEDIA_CDN_URL"),
+		MediaSigningSecret: os.Getenv("MEDIA_SIGNING_SECRET"),
 	}
 }
 

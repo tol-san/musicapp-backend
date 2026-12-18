@@ -5,3 +5,7 @@
 .env
 env.prod.yaml
 deploy/worker-vm/worker.env
+
+edge/wrangler.toml
+edge/.wrangler/
+edge/.dev.vars

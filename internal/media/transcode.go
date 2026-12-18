@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
+	"musicapp/internal/catalog"
 	"musicapp/internal/platform/storage"
 )
 
@@ -26,7 +27,7 @@ func (TranscodeTrackArgs) Kind() string { return "transcode_track" }
 
 type TranscodeTrackWorker struct {
 	river.WorkerDefaults[TranscodeTrackArgs]
-	DB              *pgxpool.Pool
+	Catalog         *catalog.Service
 	Store           *storage.Client
 	OriginalsBucket string
 	MediaBucket     string
@@ -39,24 +40,17 @@ func (w *TranscodeTrackWorker) Timeout(*river.Job[TranscodeTrackArgs]) time.Dura
 func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[TranscodeTrackArgs]) error {
 	trackID := job.Args.TrackID
 
-	if _, err := w.DB.Exec(ctx,
-		`UPDATE tracks SET status='processing', updated_at=now() WHERE id=$1`, trackID); err != nil {
+	originalKey, err := w.Catalog.BeginProcessing(ctx, trackID)
+	if err != nil || originalKey == "" {
 		return err
 	}
-
-	var originalKey string
-	if err := w.DB.QueryRow(ctx,
-		`SELECT original_key FROM tracks WHERE id=$1`, trackID).Scan(&originalKey); err != nil {
-		return err
-	}
-
 	markFailed := func() {
-		if _, err := w.DB.Exec(context.WithoutCancel(ctx),
-			`UPDATE tracks SET status='failed', updated_at=now() WHERE id=$1`, trackID); err != nil {
+		failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := w.Catalog.Failed(failCtx, trackID); err != nil {
 			slog.Error("mark track failed", "track_id", trackID, "err", err)
 		}
 	}
-
 	original, err := w.Store.Download(ctx, w.OriginalsBucket, originalKey)
 	if err != nil {
 		markFailed()
@@ -76,7 +70,7 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 		return err
 	}
 
-	duration, err := probeDuration(originalPath)
+	duration, err := probeDuration(ctx, originalPath)
 	if err != nil {
 		slog.Error("probe failed", "track_id", trackID, "err", err)
 		markFailed()
@@ -88,7 +82,7 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 		markFailed()
 		return err
 	}
-	if err := transcodeHLS(originalPath, outputDir); err != nil {
+	if err := transcodeHLS(ctx, originalPath, outputDir); err != nil {
 		slog.Error("transcode failed", "track_id", trackID, "err", err)
 		markFailed()
 		return err
@@ -129,11 +123,7 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 	}
 
 	manifestKey := prefix + "master.m3u8"
-	if _, err := w.DB.Exec(ctx,
-		`UPDATE tracks
-		 SET status='ready', duration_sec=$1, hls_manifest_key=$2, updated_at=now()
-		 WHERE id=$3`,
-		duration, manifestKey, trackID); err != nil {
+	if err := w.Catalog.Ready(ctx, trackID, duration, manifestKey); err != nil {
 		markFailed()
 		return err
 	}
@@ -142,10 +132,12 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 	return nil
 }
 
-func probeDuration(path string) (int, error) {
-	cmd := exec.Command("ffprobe",
+const audioFormats = "mp3,wav,flac,mov,mp4,m4a,3gp,3g2,mj2,aac,ogg"
+
+func probeDuration(ctx context.Context, path string) (int, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe", "-protocol_whitelist", "file", "-format_whitelist", audioFormats, "-select_streams", "a:0",
 		"-v", "error",
-		"-show_entries", "format=duration",
+		"-show_entries", "format=duration:stream=codec_type",
 		"-of", "json",
 		path,
 	)
@@ -155,6 +147,9 @@ func probeDuration(path string) (int, error) {
 	}
 
 	var result struct {
+		Streams []struct {
+			Type string `json:"codec_type"`
+		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
 		} `json:"format"`
@@ -163,21 +158,21 @@ func probeDuration(path string) (int, error) {
 		return 0, fmt.Errorf("decode ffprobe output: %w", err)
 	}
 	duration, err := strconv.ParseFloat(result.Format.Duration, 64)
-	if err != nil || duration <= 0 {
+	if err != nil || math.IsNaN(duration) || duration < 0.5 || duration > 900 || len(result.Streams) != 1 || result.Streams[0].Type != "audio" {
 		return 0, fmt.Errorf("invalid media duration")
 	}
 	return int(duration + 0.5), nil
 }
 
-func transcodeHLS(input, output string) error {
+func transcodeHLS(ctx context.Context, input, output string) error {
 	for _, variant := range []string{"64k", "128k", "256k"} {
 		if err := os.MkdirAll(filepath.Join(output, variant), 0o700); err != nil {
 			return fmt.Errorf("create variant directory: %w", err)
 		}
 	}
 
-	cmd := exec.Command("ffmpeg", "-y",
-		"-i", input,
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-format_whitelist", audioFormats,
+		"-i", input, "-t", "900", "-map_metadata", "-1",
 		"-filter_complex", "[0:a:0]asplit=3[a64][a128][a256]",
 		"-map", "[a64]", "-map", "[a128]", "-map", "[a256]",
 		"-c:a", "aac",

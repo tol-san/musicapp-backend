@@ -12,6 +12,10 @@ import (
 	"musicapp/internal/platform/httpx"
 )
 
+func validPassword(password string) bool {
+	return utf8.RuneCountInString(password) >= 8 && len(password) <= 72
+}
+
 type signupForm struct {
 	Grant    string `json:"grant"`
 	Password string `json:"password"`
@@ -22,7 +26,7 @@ type signupForm struct {
 
 func (h *Handler) finishSignup(w http.ResponseWriter, r *http.Request) {
 	var in signupForm
-	if httpx.Decode(r, &in) != nil || in.Grant == "" || strings.TrimSpace(in.Name) == "" || utf8.RuneCountInString(in.Name) > 100 || utf8.RuneCountInString(in.Password) < 8 || len(in.Password) > 72 {
+	if httpx.Decode(r, &in) != nil || in.Grant == "" || strings.TrimSpace(in.Name) == "" || utf8.RuneCountInString(in.Name) > 100 || !validPassword(in.Password) {
 		httpx.Error(w, 400, "Check your name and password")
 		return
 	}

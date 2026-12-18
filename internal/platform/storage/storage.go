@@ -3,15 +3,16 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-
-	"errors"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
@@ -61,6 +62,7 @@ func (c *Client) PresignPut(ctx context.Context, bucket, key, contentType string
 		Bucket:        aws.String(bucket),
 		Key:           aws.String(key),
 		ContentType:   aws.String(contentType),
+		IfNoneMatch:   aws.String("*"),
 		ContentLength: aws.Int64(size), // signed: R2 rejects any other size
 	}, s3.WithPresignExpires(ttl))
 	if err != nil {
@@ -69,7 +71,7 @@ func (c *Client) PresignPut(ctx context.Context, bucket, key, contentType string
 
 	return PresignedPut{
 		URL:     req.URL,
-		Headers: map[string]string{"Content-Type": contentType},
+		Headers: map[string]string{"Content-Type": contentType, "If-None-Match": "*"},
 	}, nil
 }
 
@@ -120,4 +122,41 @@ func (c *Client) EnsureBucket(ctx context.Context, bucket string) error {
 func IsNotFound(err error) bool {
 	var nf *types.NotFound
 	return errors.As(err, &nf)
+}
+
+func (c *Client) Delete(ctx context.Context, bucket, key string) error {
+	_, err := c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	return err
+}
+
+// DeleteTrackMedia only removes the generated HLS directory for a single track.
+func (c *Client) DeleteTrackMedia(ctx context.Context, bucket string, id int64) error {
+	if id <= 0 {
+		return errors.New("invalid track id")
+	}
+	prefix := fmt.Sprintf("hls/%d/", id)
+	pages := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return err
+		}
+		var keys []types.ObjectIdentifier
+		for _, obj := range page.Contents {
+			if obj.Key != nil && strings.HasPrefix(*obj.Key, prefix) {
+				keys = append(keys, types.ObjectIdentifier{Key: obj.Key})
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		out, err := c.s3.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(bucket), Delete: &types.Delete{Objects: keys}})
+		if err != nil {
+			return err
+		}
+		if len(out.Errors) > 0 {
+			return fmt.Errorf("deleting track %d: %s", id, aws.ToString(out.Errors[0].Code))
+		}
+	}
+	return nil
 }

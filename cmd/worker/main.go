@@ -8,6 +8,7 @@ import (
 
 	"github.com/riverqueue/river"
 
+	"musicapp/internal/catalog"
 	"musicapp/internal/media"
 	"musicapp/internal/platform/config"
 	"musicapp/internal/platform/db"
@@ -44,7 +45,7 @@ func main() {
 
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &media.TranscodeTrackWorker{
-		DB:              pool,
+		Catalog:         catalog.New(pool),
 		Store:           store,
 		OriginalsBucket: cfg.OriginalsBucket,
 		MediaBucket:     cfg.MediaBucket,
@@ -58,7 +59,11 @@ func main() {
 		log.Fatal("start worker: ", err)
 	}
 
+	cleanup := media.Cleanup{DB: pool, Store: store, OriginalsBucket: cfg.OriginalsBucket, MediaBucket: cfg.MediaBucket}
+	done := make(chan struct{})
+	go func() { defer close(done); cleanup.Run(ctx) }()
 	<-ctx.Done()
+	<-done
 	if err := riverClient.Stop(context.Background()); err != nil {
 		log.Fatal("stop worker: ", err)
 	}

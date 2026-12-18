@@ -15,7 +15,7 @@ help:
 	@echo 'make install-deploy          Install/update the script on the VM'
 	@echo 'make vm-status               Show VM containers and check API health'
 	@echo 'Local Compose: up down ps logs (ENV_FILE=.env.production)'
-	@echo 'Development: test run-api run-worker migrate migrate-down migrate-river status'
+	@echo 'Development: test run-api run-worker run-media migrate migrate-down migrate-river status'
 
 up:
 	$(COMPOSE) up -d
@@ -68,7 +68,13 @@ vm-status:
 	ssh "$(VM)" '/opt/musicapp/deploy.sh status'
 
 deploy: check-version
+	@ssh "$(VM)" 'cd /opt/musicapp && cmp -s compose.yaml -' < deploy/compose.yaml || { \
+		echo 'Cannot verify matching Compose files. Check SSH and compare deploy/compose.yaml with /opt/musicapp/compose.yaml before retrying.' >&2; exit 1; }
 	ssh "$(VM)" "/opt/musicapp/deploy.sh $$VERSION"
 
 release: publish
 	$(MAKE) deploy
+
+.PHONY: run-media
+run-media:
+	go run ./cmd/dev-media

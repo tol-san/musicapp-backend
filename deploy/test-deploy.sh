@@ -20,12 +20,18 @@ MOCK
 echo '#!/bin/bash
 [[ $FAIL != health ]] && echo ok' > "$tmp/curl"
 echo '#!/bin/bash
-echo "$*" >> "$LOG"' > "$tmp/ssh"
+echo "$*" >> "$LOG"
+if [[ "$*" == *"cmp -s compose.yaml"* ]]; then
+  cmp -s "${REMOTE_COMPOSE:-deploy/compose.yaml}" -
+fi' > "$tmp/ssh"
 echo '#!/bin/bash
 exit 0' > "$tmp/sleep"
 cp "$tmp/sleep" "$tmp/go"
 chmod +x "$tmp"/{docker,curl,ssh,sleep,go}
 if make deploy VERSION=latest >/dev/null 2>&1; then exit 1; fi
+echo stale > "$tmp/stale.yaml"
+if REMOTE_COMPOSE="$tmp/stale.yaml" make deploy VERSION=1.0.2 >/dev/null 2>&1; then exit 1; fi
+if grep -q '/opt/musicapp/deploy.sh' "$LOG"; then exit 1; fi
 make release VERSION=1.0.2 >/dev/null
 grep -qx 'push mrtol/musicapp-api:1.0.2' "$LOG"
 grep -qx 'push mrtol/musicapp-worker:1.0.2' "$LOG"
