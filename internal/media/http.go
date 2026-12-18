@@ -77,8 +77,14 @@ func (h *Handler) createTrack(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, 400, "bad request")
 		return
 	}
-	t, err := h.svc.CreateTrack(r.Context(), auth.UserFrom(r.Context()).ID, in)
-	result(w, 201, t, err)
+	viewer := auth.UserFrom(r.Context()).ID
+	t, err := h.svc.CreateTrack(r.Context(), viewer, in)
+	if err != nil {
+		result(w, 0, nil, err)
+		return
+	}
+	data, err := h.svc.catalog.TrackCard(r.Context(), viewer, t.ID)
+	result(w, 201, data, err)
 }
 
 func (h *Handler) stream(w http.ResponseWriter, r *http.Request) {

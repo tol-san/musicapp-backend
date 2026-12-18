@@ -9,6 +9,7 @@ import (
 
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/httpx"
+	"musicapp/internal/trackinfo"
 )
 
 // Select the latest play per track before pagination so a song cannot appear
@@ -22,9 +23,9 @@ func (h Handler) history(recent bool) http.HandlerFunc {
 	if recent {
 		source = recentPlays
 	}
-	query := `SELECT to_jsonb(t) || jsonb_build_object('play_id',p.id,'played_at',p.played_at,
+	query := `SELECT ` + trackinfo.Card + ` || jsonb_build_object('play_id',p.id,'played_at',p.played_at,
  'seconds_listened',p.seconds_listened)
- FROM (` + source + `) p JOIN library_tracks t ON t.id=p.track_id
+ FROM (` + source + `) p JOIN published_tracks t ON t.id=p.track_id
  ORDER BY p.played_at DESC,p.id DESC LIMIT $2 OFFSET $3`
 	return func(w http.ResponseWriter, r *http.Request) {
 		limit, offset, ok := httpx.Page(w, r)

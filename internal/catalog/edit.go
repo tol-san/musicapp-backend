@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"musicapp/internal/platform/httpx"
+	"musicapp/internal/trackinfo"
 )
 
 // Nullable patch fields distinguish an omitted value from an explicit reset.
@@ -80,13 +82,14 @@ func (s *Service) editTrack(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, 400, "invalid track metadata")
 		return
 	}
-	t, err := scanTrack(s.db.QueryRow(r.Context(), `UPDATE tracks SET
+	var t json.RawMessage
+	err := s.db.QueryRow(r.Context(), `UPDATE tracks AS t SET
  title=coalesce($3,title),description=coalesce($4,description),
  album_id=CASE WHEN $5 THEN $6 ELSE album_id END,
  track_number=CASE WHEN $7 THEN $8 WHEN $5 AND $6::bigint IS NULL THEN NULL ELSE track_number END
- WHERE id=$1 AND owner_id=$2 AND removed_at IS NULL
- AND ($6::bigint IS NULL OR EXISTS(SELECT FROM albums al JOIN artists a ON a.id=al.artist_id WHERE al.id=$6 AND a.owner_id=$2))
- RETURNING `+fields, id(r), uid(r), in.Title, in.Description, in.Album.Set, in.Album.Value, in.Number.Set, in.Number.Value))
+ WHERE id=$2 AND owner_id=$1 AND removed_at IS NULL
+ AND ($6::bigint IS NULL OR EXISTS(SELECT FROM albums al JOIN artists a ON a.id=al.artist_id WHERE al.id=$6 AND a.owner_id=$1))
+ RETURNING `+trackinfo.Card, uid(r), id(r), in.Title, in.Description, in.Album.Set, in.Album.Value, in.Number.Set, in.Number.Value).Scan(&t)
 	s.edited(w, r, t, err)
 }
 

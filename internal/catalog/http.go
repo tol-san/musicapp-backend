@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/httpx"
+	"musicapp/internal/trackinfo"
 )
 
 var usernameRE = regexp.MustCompile("^[a-z0-9_]{3,32}$")
@@ -47,6 +49,7 @@ func id(r *http.Request) int64 { v, _ := strconv.ParseInt(chi.URLParam(r, "id"),
 
 func (s *Service) Routes(r chi.Router) {
 	s.discoveryRoutes(r)
+	s.browseRoutes(r)
 	r.Patch("/me/artist", s.editArtist)
 	r.Patch("/tracks/{id}", s.editTrack)
 	r.Patch("/albums/{id}", s.editAlbum)
@@ -59,8 +62,8 @@ func (s *Service) Routes(r chi.Router) {
 	r.Get("/me/albums", s.albums)
 	r.Get("/me/tracks", s.tracks)
 	r.Get("/tracks/{id}", func(w http.ResponseWriter, r *http.Request) {
-		t, err := s.Track(r.Context(), uid(r), id(r))
-		respond(w, 200, t, err)
+		data, err := s.TrackCard(r.Context(), uid(r), id(r))
+		respond(w, 200, data, err)
 	})
 	r.Post("/tracks/{id}/publish", s.publish(true))
 	r.Post("/tracks/{id}/unpublish", s.publish(false))
@@ -131,22 +134,17 @@ func (s *Service) albums(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) tracks(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(r.Context(), "SELECT "+fields+" FROM tracks WHERE owner_id=$1 AND removed_at IS NULL ORDER BY id DESC", uid(r))
-	if err != nil {
-		respond(w, 0, nil, err)
-		return
-	}
-	all, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Track])
-	respond(w, 200, all, err)
+	s.list(w, r, `SELECT `+trackinfo.Card+` FROM tracks t WHERE owner_id=$1 AND removed_at IS NULL ORDER BY id DESC`, uid(r))
 }
 
 func (s *Service) publish(public bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		t, err := scanTrack(s.db.QueryRow(r.Context(), `UPDATE tracks SET
+		var t json.RawMessage
+		err := s.db.QueryRow(r.Context(), `UPDATE tracks AS t SET
  visibility=CASE WHEN $3 THEN 'public' ELSE 'private' END,
  published_at=CASE WHEN $3 THEN coalesce(published_at,now()) END
- WHERE id=$1 AND owner_id=$2 AND removed_at IS NULL AND (NOT $3 OR (status='ready' AND rights_confirmed_at IS NOT NULL))
- RETURNING `+fields, id(r), uid(r), public))
+ WHERE id=$2 AND owner_id=$1 AND removed_at IS NULL AND (NOT $3 OR (status='ready' AND rights_confirmed_at IS NOT NULL))
+ RETURNING `+trackinfo.Card, uid(r), id(r), public).Scan(&t)
 		if public && errors.Is(err, pgx.ErrNoRows) {
 			var own bool
 			err = s.db.QueryRow(r.Context(), "SELECT EXISTS(SELECT FROM tracks WHERE id=$1 AND owner_id=$2 AND removed_at IS NULL)", id(r), uid(r)).Scan(&own)

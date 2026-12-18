@@ -2,9 +2,14 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"musicapp/internal/auth"
+	"musicapp/internal/trackinfo"
 )
 
 // Service executes catalog searches against PostgreSQL using pg_trgm similarity and ILIKE.
@@ -12,14 +17,6 @@ type Service struct{ db *pgxpool.Pool }
 
 // NewService creates a new search Service backed by db.
 func NewService(db *pgxpool.Pool) *Service { return &Service{db: db} }
-
-type TrackHit struct {
-	ID          int64  `json:"id"`
-	Title       string `json:"title"`
-	Artists     string `json:"artists"`
-	AlbumID     *int64 `json:"album_id"`
-	DurationSec *int   `json:"duration_sec"`
-}
 
 type ArtistHit struct {
 	ID       int64   `json:"id"`
@@ -35,9 +32,9 @@ type AlbumHit struct {
 }
 
 type Results struct {
-	Tracks  []TrackHit  `json:"tracks"`
-	Artists []ArtistHit `json:"artists"`
-	Albums  []AlbumHit  `json:"albums"`
+	Tracks  []json.RawMessage `json:"tracks"`
+	Artists []ArtistHit       `json:"artists"`
+	Albums  []AlbumHit        `json:"albums"`
 }
 
 // escapeLike makes user input safe inside an ILIKE pattern.
@@ -49,37 +46,27 @@ func escapeLike(s string) string {
 // Search queries ready tracks, artists, and albums matching q, returning up to limit hits per category.
 func (s *Service) Search(ctx context.Context, q string, limit int) (Results, error) {
 	like := "%" + escapeLike(q) + "%"
-	res := Results{Tracks: []TrackHit{}, Artists: []ArtistHit{}, Albums: []AlbumHit{}}
+	res := Results{Tracks: []json.RawMessage{}, Artists: []ArtistHit{}, Albums: []AlbumHit{}}
 
 	// ---- tracks (title or any artist name) ----
 	rows, err := s.db.Query(ctx, `
-		SELECT t.id, t.title, t.album_id, t.duration_sec,
-		  COALESCE((SELECT string_agg(a.name, ', ' ORDER BY (ta.role='main') DESC, a.name)
-		            FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
-		            WHERE ta.track_id = t.id), '') AS artists
-		FROM published_tracks t
+		SELECT `+trackinfo.Card+`
+        FROM published_tracks t
 		WHERE (
-		  t.title ILIKE $2 OR t.title % $1 OR EXISTS (
+		  t.title ILIKE $3 OR t.title % $2 OR EXISTS (
 		    SELECT 1 FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
-		    WHERE ta.track_id = t.id AND (a.name ILIKE $2 OR a.name % $1)))
+		    WHERE ta.track_id = t.id AND (a.name ILIKE $3 OR a.name % $2)))
 		ORDER BY GREATEST(
-		  similarity(t.title, $1),
-		  COALESCE((SELECT max(similarity(a.name, $1))
+		  similarity(t.title, $2),
+		  COALESCE((SELECT max(similarity(a.name, $2))
 		            FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
 		            WHERE ta.track_id = t.id), 0)) DESC, t.id DESC
-		LIMIT $3`, q, like, limit)
+		LIMIT $4`, auth.UserFrom(ctx).ID, q, like, limit)
 	if err != nil {
 		return res, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var h TrackHit
-		if err := rows.Scan(&h.ID, &h.Title, &h.AlbumID, &h.DurationSec, &h.Artists); err != nil {
-			return res, err
-		}
-		res.Tracks = append(res.Tracks, h)
-	}
-	if err := rows.Err(); err != nil {
+	res.Tracks, err = pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+	if err != nil {
 		return res, err
 	}
 

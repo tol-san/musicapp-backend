@@ -214,6 +214,7 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 
+		w.Header().Set("Cache-Control", "private, no-store")
 		next.ServeHTTP(
 			w,
 			r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)),

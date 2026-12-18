@@ -18,6 +18,7 @@ import (
 
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/httpx"
+	"musicapp/internal/trackinfo"
 )
 
 type Handler struct{ DB *pgxpool.Pool }
@@ -122,12 +123,12 @@ func (h Handler) mine(w http.ResponseWriter, r *http.Request) {
 func (h Handler) details(w http.ResponseWriter, r *http.Request) {
 	var data json.RawMessage
 	err := h.DB.QueryRow(r.Context(), `SELECT jsonb_build_object(
- 'id',p.id,'name',p.name,'is_public',p.is_public,'is_owner',p.user_id=$2,
+ 'id',p.id,'name',p.name,'is_public',p.is_public,'is_owner',p.user_id=$1,
  'created_at',p.created_at,'updated_at',p.updated_at,
- 'tracks',COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY pt.position)
- FROM playlist_tracks pt JOIN library_tracks t ON t.id=pt.track_id
+ 'tracks',COALESCE((SELECT jsonb_agg(`+trackinfo.Card+` ORDER BY pt.position)
+ FROM playlist_tracks pt JOIN published_tracks t ON t.id=pt.track_id
  WHERE pt.playlist_id=p.id),'[]'::jsonb))
- FROM playlists p WHERE p.id=$1 AND (p.user_id=$2 OR p.is_public)`, param(r, "id"), user(r)).Scan(&data)
+ FROM playlists p WHERE p.id=$2 AND (p.user_id=$1 OR p.is_public)`, user(r), param(r, "id")).Scan(&data)
 	reply(w, 200, data, err)
 }
 
@@ -175,8 +176,8 @@ func (h Handler) unlike(w http.ResponseWriter, r *http.Request) {
 
 func (h Handler) liked(w http.ResponseWriter, r *http.Request) {
 	var data json.RawMessage
-	err := h.DB.QueryRow(r.Context(), `SELECT coalesce(jsonb_agg(to_jsonb(t)||jsonb_build_object('liked_at',l.liked_at)
+	err := h.DB.QueryRow(r.Context(), `SELECT coalesce(jsonb_agg(`+trackinfo.Card+`||jsonb_build_object('liked_at',l.liked_at)
  ORDER BY l.liked_at DESC,l.track_id DESC),'[]'::jsonb)
- FROM liked_tracks l JOIN library_tracks t ON t.id=l.track_id WHERE l.user_id=$1`, user(r)).Scan(&data)
+ FROM liked_tracks l JOIN published_tracks t ON t.id=l.track_id WHERE l.user_id=$1`, user(r)).Scan(&data)
 	reply(w, 200, data, err)
 }

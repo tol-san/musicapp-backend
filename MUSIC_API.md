@@ -74,7 +74,7 @@ All five routes below require a session.
 
 Redis suppresses repeat plays for five minutes per listener and track. A PostgreSQL transaction serializes cache misses for that pair so a Redis restart cannot double-count them. The listening duration is reported by the client. It is not independent proof of playback.
 
-Sessions are cached by token hash for at most 60 seconds and never past their database expiry. Logout and password reset invalidate affected sessions. Charts and artist pages are cached for 60 seconds. Publish, unpublish and removal retire the current catalog cache. Playback authorization always checks the database.
+Sessions are cached by token hash for at most 60 seconds and never past their database expiry. Logout and password reset invalidate affected sessions. Chart and artist rankings are cached for 60 seconds. Each read checks visibility and loads current track details and likes for the signed-in listener. Publish, unpublish and removal retire the current catalog cache. Playback authorization always checks the database.
 
 | Redis rate limit | Default |
 |---|---|
@@ -135,7 +135,7 @@ Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./interna
 
 ## Creator management
 
-These routes require a bearer session and use the current creator's profile. No additional migration is needed after migration 10. A missing or inaccessible resource returns 404.
+These routes require a bearer session and use the current creator's profile. Apply migrations through version 13 for the current track responses. A missing or inaccessible resource returns 404.
 
 | Method and route | Request and result |
 |---|---|
@@ -150,3 +150,38 @@ These routes require a bearer session and use the current creator's profile. No 
 Use the image bytes as the PUT body, without multipart encoding. Artwork is public to anyone with its URL. The API accepts up to 5 MiB, 4096 pixels per side and 8 megapixels, then re-encodes as JPEG and stores it in the processed bucket. The limit is 20 artwork attempts per account per hour. Replacement and album deletion trigger best-effort cleanup of previous managed objects. Edge caches can retain images for up to an hour. Deploy the updated Worker for production artwork delivery. Audio remains on the signed HLS path.
 
 Run the creator integration test with CREATOR_TEST_DATABASE_URL and MEDIA_TEST_ENDPOINT set to disposable services as described in Verification.
+
+## Listener catalog and resume playback
+
+Run `make migrate` through version 13. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
+
+| Method and path | Response |
+|---|---|
+| GET /tracks | Published tracks, newest publication first. Same ordering as /tracks/new-releases. |
+| GET /albums | Albums with published tracks, newest release date first, undated albums last. Includes artist and public track_count. |
+| GET /albums/{id} | Album with its full published tracks array, ordered by track_number then ID. An empty or hidden album returns 404. |
+| GET /artists | Artists credited on published tracks, sorted by name. |
+| GET /artists/{id}/albums | Albums belonging to this artist with at least one published track. |
+| GET /artists/{id}/top-tracks | Main and featured tracks ranked by all-time qualified plays, then most recent publication. Includes plays. |
+| GET /genres | All genres as id and name pairs in alphabetical order. No pagination. |
+| GET /moods | All moods as id and name pairs in alphabetical order. No pagination. |
+| GET /tracks/{id}/lyrics | Stored plain text in lyrics, with track_id and updated_at. A missing lyric or unavailable track returns 404. |
+| GET /tracks/{id}/similar | Other published tracks, ranked by shared artists (4 points each), genres (2), moods (1), and related artists (3 times stored similarity). Ties favor newer publications. An unavailable source returns 404. |
+| PUT /me/playback | Saves the current listener's position. Returns 204. |
+| GET /me/playback | Saved track_id, position_ms, shuffle_enabled, repeat_mode, updated_at and nested track. Returns 404 if unsaved or no longer playable. |
+
+Track objects preserve the `artists` display string and add `artist_details` with ID, name, username, image URL and credit role. They include `album_id`, nested `album` (null for singles), `duration_sec`, `genres`, `moods`, `language_code`, `country_code`, `is_explicit` and the requesting listener's `is_liked`. Track-level `cover_url` and `release_date` take precedence over album values. Missing tags are empty arrays. Unknown language, dates, artwork and explicit status may be null.
+
+Save a position with `PUT /me/playback` and a JSON body.
+
+```json
+{"track_id":42,"position_ms":144000,"shuffle_enabled":false,"repeat_mode":"off"}
+```
+
+Both track_id and position_ms are required. Position is measured in milliseconds from zero through track duration. Optional shuffle and repeat settings persist across saves. Defaults are false and off. Repeat accepts off, one or all. Invalid input returns 400 and an unavailable track returns 404. Saving does not count a play. Use `POST /plays` separately and fetch a fresh streaming URL from `GET /tracks/{id}/stream` on resume.
+
+Run the catalog integration test against a freshly migrated disposable database. Set TEST_REDIS_URL for shared ranking cache coverage.
+
+```sh
+CATALOG_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 -run TestListenerCatalog ./internal/catalog
+```
