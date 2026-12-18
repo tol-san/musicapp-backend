@@ -25,7 +25,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, workers *river.Workers) (*Clie
 
 	return river.NewClient(driver, &river.Config{
 		Queues: map[string]river.QueueConfig{
-			river.QueueDefault: river.QueueConfig{MaxWorkers: 5},
+			river.QueueDefault: river.QueueConfig{MaxWorkers: 2},
 		},
 		Workers: workers,
 	})
