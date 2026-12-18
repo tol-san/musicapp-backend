@@ -24,10 +24,12 @@ import (
 	"musicapp/internal/platform/db"
 	"musicapp/internal/platform/mailer"
 	"musicapp/internal/platform/queue"
+	"musicapp/internal/playlists"
 
 	"musicapp/internal/media"
 	"musicapp/internal/platform/storage"
 	"musicapp/internal/search"
+	"musicapp/internal/social"
 )
 
 func main() {
@@ -142,6 +144,8 @@ func main() {
 	r.Group(func(r chi.Router) {
 		r.Use(authH.RequireAuth)
 		cat.Routes(r)
+		playlists.Handler{DB: pool}.Routes(r)
+		social.Handler{DB: pool}.Routes(r)
 		media.NewHandler(mediaSvc, signer).WithCache(shared).Routes(r)
 		analytics.Handler{DB: pool, Cache: shared}.Routes(r)
 	})

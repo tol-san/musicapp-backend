@@ -93,3 +93,42 @@ To run the Redis integration tests use an isolated Redis database and migrated d
 ```sh
 TEST_REDIS_URL=redis://127.0.0.1:6379/15 ACTIVITY_TEST_DATABASE_URL="$TEST_DATABASE_URL" SIGNUP_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/analytics ./internal/auth
 ```
+
+## Playlists and liked songs
+
+Apply migration 9 before starting the API. All routes require a bearer session. Playlists default to private. Other signed-in users can view a public playlist by ID. Only the owner can change it. Inaccessible playlists return 404.
+
+| Method and path | Request and response |
+|---|---|
+| POST /playlists | Send `{"name":"Road trip","is_public":false}`. Returns 201 and playlist metadata. Names must contain 1–120 characters after trimming. |
+| GET /me/playlists | Returns your playlists ordered by most recently updated. |
+| GET /playlists/{id} | Returns metadata, is_owner and an ordered tracks array. |
+| PATCH /playlists/{id} | Send name, is_public or both. Returns updated metadata. |
+| DELETE /playlists/{id} | Deletes the playlist and its entries. Songs and likes are unaffected. |
+| POST /playlists/{id}/tracks | Send `{"track_id":42}` to append. Duplicate entries return 409. |
+| DELETE /playlists/{id}/tracks/{track_id} | Removes the entry and closes the gap in the order. |
+| PUT /playlists/{id}/tracks/order | Send `{"track_ids":[42,17,9]}` with every currently visible ID exactly once. Invalid orders return 400 without changes. |
+| POST /tracks/{id}/like | Likes a song. Repeating the call keeps the original timestamp. |
+| DELETE /tracks/{id}/like | Removes a like. Safe to repeat. |
+| GET /me/liked-tracks | Returns the current user's liked songs, newest first, including liked_at. |
+
+Successful deletes, track additions, reorders and likes return 204 with no body. Track summaries include id, title, artists, album_id and duration_sec. Only published songs are available. Unpublishing hides existing entries and likes until republication. Reordering keeps the slots of hidden songs.
+
+Run `LIBRARY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/playlists` with a disposable migrated PostgreSQL database.
+
+## Social and discovery
+
+Apply migration 10. These routes require a bearer session. All four list endpoints return JSON arrays and accept `limit` (1–100, default 20) and `offset` (nonnegative, default 0).
+
+| Route | Behavior |
+|---|---|
+| POST /artists/{id}/follow | Follow an artist. Returns 204 or 404 for an unknown artist. |
+| DELETE /artists/{id}/follow | Unfollow an artist. Returns 204. |
+| GET /me/following | Followed artists ordered by followed_at, newest first. |
+| GET /me/recently-played | One entry per track, ordered by the listener's latest play. |
+| GET /me/history | Every counted play by the signed-in listener, newest first. |
+| GET /tracks/new-releases | Singles and album tracks ordered by published_at, newest first. |
+
+Follow and unfollow accept no body and are safe to retry. Track lists include only published, ready, nonremoved songs. Listening entries include the track summary, play_id, played_at and seconds_listened. They use the qualified plays stored by POST /plays. New releases include published_at.
+
+Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/social` against a disposable migrated PostgreSQL database.

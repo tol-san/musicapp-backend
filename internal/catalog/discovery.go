@@ -13,12 +13,14 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"musicapp/internal/platform/cache"
+	"musicapp/internal/platform/httpx"
 )
 
 func (s *Service) WithCache(c *cache.Store) *Service { s.cache = c; return s }
 
 func (s *Service) discoveryRoutes(r chi.Router) {
 	r.Get("/tracks/top", s.chart(false))
+	r.Get("/tracks/new-releases", s.newReleases)
 	r.Get("/tracks/trending", s.chart(true))
 	r.Get("/artists/{id}", s.artist)
 }
@@ -126,4 +128,22 @@ func (s *Service) artist(w http.ResponseWriter, r *http.Request) {
 		page.Tracks, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Track])
 		return page, err
 	})
+}
+
+// New releases are published tracks, including singles and album tracks.
+func (s *Service) newReleases(w http.ResponseWriter, r *http.Request) {
+	limit, offset, ok := httpx.Page(w, r)
+	if !ok {
+		return
+	}
+	rows, err := s.db.Query(r.Context(), `
+ SELECT to_jsonb(t)||jsonb_build_object('published_at',p.published_at)
+ FROM published_tracks p JOIN library_tracks t ON t.id=p.id
+ ORDER BY p.published_at DESC,p.id DESC LIMIT $1 OFFSET $2`, limit, offset)
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+	respond(w, 200, items, err)
 }
