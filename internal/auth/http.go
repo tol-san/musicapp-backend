@@ -60,6 +60,11 @@ func (h *Handler) emailStart(signup bool) http.HandlerFunc {
 			httpx.Error(w, 400, "invalid email")
 		case errors.Is(err, ErrRateLimited):
 			httpx.Error(w, 429, "too many requests, try later")
+		case errors.Is(err, ErrEmailTaken):
+			httpx.Error(w, http.StatusConflict, ErrEmailTaken.Error())
+		case errors.Is(err, ErrEmailDelivery):
+			slog.Error("verification email delivery failed", "err", err)
+			httpx.Error(w, http.StatusServiceUnavailable, "We couldn't send your verification code. Please try again later.")
 		default:
 			slog.Error("email start", "err", err)
 			httpx.Error(w, 500, "internal error")

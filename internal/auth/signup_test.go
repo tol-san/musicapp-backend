@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -15,11 +16,14 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-type signupMailbox struct{ code string }
+type signupMailbox struct {
+	code string
+	err  error
+}
 
 func (m *signupMailbox) Send(_ context.Context, _, _, body string) error {
 	m.code = strings.TrimSuffix(strings.Fields(body)[3], ".")
-	return nil
+	return m.err
 }
 
 // Run against a migrated, disposable PostgreSQL database.
@@ -54,6 +58,12 @@ func TestSignup(t *testing.T) {
 	}
 	email := strings.ToLower(rand.Text()) + "@example.com"
 	input := map[string]any{"email": email}
+	post("signup/start", map[string]any{"email": "invalid@example"}, 400)
+	mail.err = errors.New("550 unverified sender")
+	if response := post("signup/start", input, 503); response["error"] != "We couldn't send your verification code. Please try again later." {
+		t.Fatal("expected safe delivery error", response)
+	}
+	mail.err = nil
 	post("signup/start", input, 202)
 	if len(mail.code) != 4 {
 		t.Fatal("expected four digits")
@@ -62,7 +72,13 @@ func TestSignup(t *testing.T) {
 	post("email/verify", input, 401)
 	grant := post("signup/verify", input, 200)["grant"]
 	post("signup/verify", input, 401)
-	form := map[string]any{"grant": grant, "password": "test password", "display_name": "Tol", "news_opt_in": true}
+	form := map[string]any{"grant": grant, "password": "1234567", "display_name": "Tol"}
+	post("signup/finish", form, 400)
+	form["password"] = "12345678"
+	// A second verification can happen before either signup finishes.
+	post("signup/start", input, 202)
+	input["code"] = mail.code
+	secondGrant := post("signup/verify", input, 200)["grant"]
 	result := post("signup/finish", form, 201)
 	post("signup/finish", form, 401)
 	user, err := svc.UserByToken(ctx, result["token"].(string))
@@ -74,12 +90,15 @@ func TestSignup(t *testing.T) {
 	if err := db.QueryRow(ctx, "SELECT password_hash,news_opt_in,sharing_opt_in FROM users WHERE id=$1", user.ID).Scan(&hash, &news, &sharing); err != nil {
 		t.Fatal(err)
 	}
-	if !news || sharing || bcrypt.CompareHashAndPassword([]byte(hash), []byte("test password")) != nil {
+	if news || sharing || bcrypt.CompareHashAndPassword([]byte(hash), []byte("12345678")) != nil {
 		t.Fatal("incorrect profile")
 	}
-	post("signup/start", input, 202)
-	input["code"] = mail.code
-	form["grant"] = post("signup/verify", input, 200)["grant"]
+	mail.code = ""
+	post("signup/start", map[string]any{"email": " " + strings.ToUpper(email) + " "}, 409)
+	if mail.code != "" {
+		t.Fatal("sent a signup code for an existing account")
+	}
+	form["grant"] = secondGrant
 	post("signup/finish", form, 409)
 	post("email/start", input, 202)
 	if len(mail.code) != 6 {

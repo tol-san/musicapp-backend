@@ -30,6 +30,10 @@ trap 'rm -f "$candidate"' EXIT
 sed "s/^APP_VERSION=.*/APP_VERSION=$version/" "$env_file" > "$candidate"
 env_file=$candidate
 compose config --quiet
+if grep -Eiq '^[[:space:]]*(export[[:space:]]+)?SMTP_FROM[[:space:]]*=.*@yourdomain[.]com([^[:alnum:].-]|$)' "$env_file"; then
+  echo "Replace SMTP_FROM in .env.production with a sender on a verified domain before deploying." >&2
+  exit 1
+fi
 compose pull api worker
 
 echo "Backing up PostgreSQL to $backup"

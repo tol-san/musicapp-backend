@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -20,11 +21,13 @@ import (
 )
 
 var (
-	ErrInvalidEmail = errors.New("invalid email")
-	ErrRateLimited  = errors.New("too many requests")
-	ErrInvalidCode  = errors.New("invalid or expired code")
-	ErrUnverified   = errors.New("email not verified by provider")
-	ErrUnauthorized = errors.New("unauthorized")
+	ErrEmailTaken    = errors.New("This account already exists. Please log in.")
+	ErrEmailDelivery = errors.New("verification email delivery failed")
+	ErrInvalidEmail  = errors.New("invalid email")
+	ErrRateLimited   = errors.New("too many requests")
+	ErrInvalidCode   = errors.New("invalid or expired code")
+	ErrUnverified    = errors.New("email not verified by provider")
+	ErrUnauthorized  = errors.New("unauthorized")
 )
 
 type User struct {
@@ -45,10 +48,25 @@ func NewService(db *pgxpool.Pool, m mailer.Mailer, secret string) *Service {
 
 // ---------- email code ----------
 
+var signupEmailPattern = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+
 func (s *Service) StartEmail(ctx context.Context, email string, signup bool) error {
 	email = normalizeEmail(email)
 	if len(email) < 3 || len(email) > 254 || !strings.Contains(email, "@") {
 		return ErrInvalidEmail
+	}
+
+	if signup {
+		if !signupEmailPattern.MatchString(email) {
+			return ErrInvalidEmail
+		}
+		var taken bool
+		if err := s.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM users WHERE email=$1)", email).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			return ErrEmailTaken
+		}
 	}
 
 	var recent int
@@ -89,8 +107,11 @@ func (s *Service) StartEmail(ctx context.Context, email string, signup bool) err
 		return err
 	}
 
-	return s.mail.Send(ctx, email, "Your verification code",
-		"Your code is "+code+". It expires in 10 minutes.")
+	if err := s.mail.Send(ctx, email, "Your verification code",
+		"Your code is "+code+". It expires in 10 minutes."); err != nil {
+		return fmt.Errorf("%w: %w", ErrEmailDelivery, err)
+	}
+	return nil
 }
 
 func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, signup bool) (string, User, error) {

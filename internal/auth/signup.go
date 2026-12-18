@@ -22,7 +22,7 @@ type signupForm struct {
 
 func (h *Handler) finishSignup(w http.ResponseWriter, r *http.Request) {
 	var in signupForm
-	if httpx.Decode(r, &in) != nil || in.Grant == "" || strings.TrimSpace(in.Name) == "" || utf8.RuneCountInString(in.Name) > 100 || utf8.RuneCountInString(in.Password) < 9 || len(in.Password) > 72 {
+	if httpx.Decode(r, &in) != nil || in.Grant == "" || strings.TrimSpace(in.Name) == "" || utf8.RuneCountInString(in.Name) > 100 || utf8.RuneCountInString(in.Password) < 8 || len(in.Password) > 72 {
 		httpx.Error(w, 400, "Check your name and password")
 		return
 	}
@@ -50,7 +50,7 @@ func (h *Handler) finishSignup(w http.ResponseWriter, r *http.Request) {
  VALUES ($1,$2,now(),$3,$4,$5,now()) ON CONFLICT(email) DO NOTHING RETURNING id,email,display_name`,
 			email, strings.TrimSpace(in.Name), string(hash), in.News, in.Sharing).Scan(&user.ID, &user.Email, &user.DisplayName)
 		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.Error(w, 409, "This account already exists. Please log in.")
+			httpx.Error(w, http.StatusConflict, ErrEmailTaken.Error())
 			return
 		}
 	}
