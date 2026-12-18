@@ -98,7 +98,7 @@ func TestRedisActivity(t *testing.T) {
 	var counted atomic.Int64
 	for range 16 {
 		wg.Go(func() {
-			ok, err := h.record(ctx, lid, track, 20)
+			ok, err := h.record(ctx, lid, track, 20, "")
 			if err != nil {
 				t.Error(err)
 			}

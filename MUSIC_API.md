@@ -54,7 +54,7 @@ The test uploads synthetic audio, checks cross-account access and duplicate requ
 
 ## Redis and listener activity
 
-Start local Redis with `docker start musicapp-dev-redis` if stopped. The API checks Redis at startup and defaults to `redis://127.0.0.1:6379/0`. For a fresh development setup use the following command and run `make migrate` through migration 8.
+Start local Redis with `docker start musicapp-dev-redis` if stopped. The API checks Redis at startup and defaults to `redis://127.0.0.1:6379/0`. For a fresh development setup use the following command and run `make migrate` through migration 14.
 
 ```sh
 docker run -d --name musicapp-dev-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --save '' --appendonly no --maxmemory 128mb --maxmemory-policy noeviction
@@ -69,7 +69,7 @@ All five routes below require a session.
 | POST /plays | Send `{"track_id":1,"seconds_listened":30}` once the listener reaches 30 seconds or half the duration, whichever comes first. Only published tracks qualify. A short play returns 422. A duplicate returns 200 with `{"counted":false}`. |
 | POST /reports | Send `{"track_id":1,"reason":"Incorrect attribution"}`. Returns 201 once per user and published track, then 409. |
 | GET /tracks/top | Up to 50 published tracks ordered by all-time plays |
-| GET /tracks/trending | Up to 50 published tracks ordered by plays in the last 24 hours |
+| GET /tracks/trending | Up to 50 published tracks ordered by plays in the last 24 hours. Use ?country=KH for Cambodia. |
 | GET /artists/{id} | Artist profile with up to 50 most recently published tracks |
 
 Redis suppresses repeat plays for five minutes per listener and track. A PostgreSQL transaction serializes cache misses for that pair so a Redis restart cannot double-count them. The listening duration is reported by the client. It is not independent proof of playback.
@@ -96,7 +96,7 @@ TEST_REDIS_URL=redis://127.0.0.1:6379/15 ACTIVITY_TEST_DATABASE_URL="$TEST_DATAB
 
 ## Playlists and liked songs
 
-Apply migration 9 before starting the API. All routes require a bearer session. Playlists default to private. Other signed-in users can view a public playlist by ID. Only the owner can change it. Inaccessible playlists return 404.
+Apply all migrations before starting the API. All routes require a bearer session. Playlists default to private. Other signed-in users can view a public playlist by ID. Only the owner can change it. Inaccessible playlists return 404.
 
 | Method and path | Request and response |
 |---|---|
@@ -118,7 +118,7 @@ Run `LIBRARY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/
 
 ## Social and discovery
 
-Apply migration 10. These routes require a bearer session. All four list endpoints return JSON arrays and accept `limit` (1–100, default 20) and `offset` (nonnegative, default 0).
+Apply all migrations. These routes require a bearer session. All four list endpoints return JSON arrays and accept `limit` (1–100, default 20) and `offset` (nonnegative, default 0).
 
 | Route | Behavior |
 |---|---|
@@ -135,7 +135,7 @@ Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./interna
 
 ## Creator management
 
-These routes require a bearer session and use the current creator's profile. Apply migrations through version 13 for the current track responses. A missing or inaccessible resource returns 404.
+These routes require a bearer session and use the current creator's profile. Apply migrations through version 14 for the current track responses. A missing or inaccessible resource returns 404.
 
 | Method and route | Request and result |
 |---|---|
@@ -153,7 +153,7 @@ Run the creator integration test with CREATOR_TEST_DATABASE_URL and MEDIA_TEST_E
 
 ## Listener catalog and resume playback
 
-Run `make migrate` through version 13. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
+Run `make migrate` through version 14. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
 
 | Method and path | Response |
 |---|---|
@@ -184,4 +184,49 @@ Run the catalog integration test against a freshly migrated disposable database.
 
 ```sh
 CATALOG_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 -run TestListenerCatalog ./internal/catalog
+```
+
+## Home feed and discovery
+
+Apply migration 14 before upgrading the API. All nine endpoints require a bearer session. Use `limit` (1–100, default 20) and zero-based `offset`. Invalid pagination or country syntax returns 400. Individual lists return arrays, including an empty array for no matches.
+
+| Route | Behavior |
+|---|---|
+| GET /home?country=KH&limit=4&offset=0 | Returns up to four sections, starting at the first section. Country only affects trending. |
+| GET /me/top-artists | Artists credited on the listener's played tracks ranked by play count, with followed artists included even before their first play. Includes plays and is_following. |
+| GET /me/top-tracks | Listener's most played tracks, with ties ordered by latest play. |
+| GET /albums/popular | Albums ranked by total plays of their currently published tracks. |
+| GET /artists/popular | Artists ranked by total plays, counting each credited artist once per play. |
+| GET /tracks/trending?country=KH | Last 24 hours of qualified plays in the requested market. Omitting country returns global results. Pagination is within the top 50, with 50 returned by default. |
+| GET /genres/{id}/tracks | Published tracks in the genre, newest first. Unknown genre returns 404. |
+| GET /moods/{id}/tracks | Published tracks in the mood, newest first. Unknown mood returns 404. |
+| GET /playlists/featured | Public playlists in editorial position order with at least one playable track. Includes track_count and the first available cover in track order. |
+
+Personal and popular rankings use all-time qualified plays unless a time window is specified. Global popularity requires at least one play. The feed excludes removed, private and unready songs. Likes are resolved for the requesting listener.
+
+### Loading Home
+
+The response has a `sections` array and `next_offset`. Each section contains `key`, `title`, `type` and `items`. Each preview contains up to eight items. The default response includes all ten sections. Use `next_offset` as the next request's `offset` and stop at null. Empty sections keep their position and return `items: []` so the app can hide them without changing pagination.
+
+| Section key | Full list |
+|---|---|
+| recently_played | /me/recently-played |
+| new_releases | /tracks/new-releases |
+| top_artists | /me/top-artists |
+| top_tracks | /me/top-tracks |
+| trending | /tracks/trending |
+| featured_playlists | /playlists/featured |
+| popular_artists | /artists/popular |
+| popular_albums | /albums/popular |
+| moods | /moods |
+| genres | /genres |
+
+### Reporting a listener market
+
+The client can supply an optional two-letter country code on `POST /plays`. For example, send `{"track_id":42,"seconds_listened":35,"country_code":"KH"}`. The server uppercases the value and records it on qualified plays. This is a client-reported market, independent of the track's country of origin. The server does not infer location. Older plays and plays without a market count only toward global and personal statistics. Nonempty chart rankings can take up to 60 seconds to refresh. An empty regional chart stays empty until it has matching plays.
+
+Run the Home test against a fresh, disposable database migrated through 14 and a local Redis instance.
+
+```sh
+HOME_TEST_DATABASE_URL="$TEST_DATABASE_URL" TEST_REDIS_URL=redis://127.0.0.1:6379/15 go test -count=1 -run TestHomeFeed ./internal/catalog
 ```

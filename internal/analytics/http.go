@@ -40,14 +40,24 @@ var errTooShort = errors.New("listen for 30 seconds or half the track first")
 
 func (h Handler) play(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Track   int64 `json:"track_id"`
-		Seconds int   `json:"seconds_listened"`
+		Track   int64   `json:"track_id"`
+		Seconds int     `json:"seconds_listened"`
+		Country *string `json:"country_code"`
 	}
 	if httpx.Decode(r, &in) != nil || in.Track <= 0 || in.Seconds < 1 {
 		httpx.Error(w, 400, "track_id and seconds_listened required")
 		return
 	}
-	counted, err := h.record(r.Context(), auth.UserFrom(r.Context()).ID, in.Track, in.Seconds)
+	var country string
+	if in.Country != nil {
+		var ok bool
+		country, ok = httpx.Country(*in.Country)
+		if !ok {
+			httpx.Error(w, 400, "country_code must be a two-letter code")
+			return
+		}
+	}
+	counted, err := h.record(r.Context(), auth.UserFrom(r.Context()).ID, in.Track, in.Seconds, country)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		httpx.Error(w, 404, "track unavailable")
@@ -61,7 +71,7 @@ func (h Handler) play(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h Handler) record(ctx context.Context, uid, track int64, seconds int) (bool, error) {
+func (h Handler) record(ctx context.Context, uid, track int64, seconds int, country string) (bool, error) {
 	pair := fmt.Sprintf("%d:%d", uid, track)
 	key := h.Cache.Prefix + "play:" + pair
 	if h.Cache.Client.Exists(ctx, key).Val() > 0 {
@@ -93,7 +103,7 @@ func (h Handler) record(ctx context.Context, uid, track int64, seconds int) (boo
 	counted := last == nil || now.Sub(*last) >= playWindow
 	ttl := playWindow
 	if counted {
-		if _, err = tx.Exec(ctx, `INSERT INTO plays(user_id,track_id,played_at,seconds_listened) VALUES($1,$2,$3,$4)`, uid, track, now, min(duration, seconds)); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO plays(user_id,track_id,played_at,seconds_listened,country_code) VALUES($1,$2,$3,$4,NULLIF($5,''))`, uid, track, now, min(duration, seconds), country); err != nil {
 			return false, err
 		}
 	} else {

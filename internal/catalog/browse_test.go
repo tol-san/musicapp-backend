@@ -21,7 +21,7 @@ import (
 func TestListenerCatalog(t *testing.T) {
 	url := os.Getenv("CATALOG_TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("requires a disposable PostgreSQL database migrated through 13")
+		t.Skip("requires a disposable PostgreSQL database migrated through 14")
 	}
 	check := func(err error) {
 		t.Helper()

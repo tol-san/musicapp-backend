@@ -12,12 +12,14 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"musicapp/internal/platform/cache"
+	"musicapp/internal/platform/httpx"
 	"musicapp/internal/trackinfo"
 )
 
 func (s *Service) WithCache(c *cache.Store) *Service { s.cache = c; return s }
 
 func (s *Service) discoveryRoutes(r chi.Router) {
+	s.homeRoutes(r)
 	r.Get("/tracks/top", s.chart(false))
 	r.Get("/tracks/new-releases", s.newReleases)
 	r.Get("/tracks/trending", s.chart(true))
@@ -59,29 +61,51 @@ func (s *Service) ranking(ctx context.Context, name, query string, args ...any) 
 	}
 	var data json.RawMessage
 	err := s.db.QueryRow(ctx, query, args...).Scan(&data)
-	if err == nil && key != "" {
+	// Do not hide the first play in a new market behind an empty cached chart.
+	if err == nil && key != "" && string(data) != "[]" {
 		s.cache.Client.Set(ctx, key, []byte(data), time.Minute)
 	}
 	return data, err
 }
 
+const chartItems = `SELECT ` + trackinfo.Card + ` || jsonb_build_object('plays',ranked.plays)
+ FROM jsonb_to_recordset($2::jsonb) AS ranked(id bigint,plays bigint)
+ JOIN published_tracks t ON t.id=ranked.id ORDER BY ranked.plays DESC,t.id DESC LIMIT $3 OFFSET $4`
+
+func (s *Service) chartRanks(ctx context.Context, trending bool, market string) (json.RawMessage, error) {
+	name := "top"
+	if trending {
+		name = "trending:" + market
+	}
+	return s.ranking(ctx, name, `SELECT coalesce(jsonb_agg(ranked),'[]') FROM (
+ SELECT t.id,count(*) AS plays FROM plays p JOIN published_tracks t ON t.id=p.track_id
+ WHERE (NOT $1::boolean OR p.played_at>now()-interval '24 hours')
+ AND ($2::text='' OR p.country_code=$2)
+ GROUP BY t.id ORDER BY plays DESC,t.id DESC LIMIT 50) ranked`, trending, market)
+}
+
 func (s *Service) chart(trending bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		name := "top"
-		if trending {
-			name = "trending"
+		var market string
+		limit, offset, ok := httpx.Page(w, r)
+		if !ok {
+			return
 		}
-		ranks, err := s.ranking(r.Context(), name, `SELECT coalesce(jsonb_agg(ranked),'[]') FROM (
- SELECT t.id,count(*) AS plays FROM plays p JOIN published_tracks t ON t.id=p.track_id
- WHERE NOT $1::boolean OR p.played_at>now()-interval '24 hours'
- GROUP BY t.id ORDER BY plays DESC,t.id DESC LIMIT 50) ranked`, trending)
+		if !r.URL.Query().Has("limit") {
+			limit = 50
+		}
+		if trending {
+			market, ok = httpx.Market(w, r)
+			if !ok {
+				return
+			}
+		}
+		ranks, err := s.chartRanks(r.Context(), trending, market)
 		if err != nil {
 			respond(w, 0, nil, err)
 			return
 		}
-		s.list(w, r, `SELECT `+trackinfo.Card+` || jsonb_build_object('plays',ranked.plays)
- FROM jsonb_to_recordset($2::jsonb) AS ranked(id bigint,plays bigint)
- JOIN published_tracks t ON t.id=ranked.id ORDER BY ranked.plays DESC,t.id DESC`, uid(r), ranks)
+		s.list(w, r, chartItems, uid(r), ranks, limit, offset)
 	}
 }
 

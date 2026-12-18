@@ -48,8 +48,7 @@ func (s *Service) newReleases(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.list(w, r, `SELECT `+trackinfo.Card+` FROM published_tracks t
- ORDER BY t.published_at DESC,t.id DESC LIMIT $2 OFFSET $3`, uid(r), limit, offset)
+	s.list(w, r, releasesSQL, uid(r), limit, offset)
 }
 
 func (s *Service) tags(table string) http.HandlerFunc {
