@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"musicapp/internal/platform/queue"
@@ -85,32 +86,8 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, trackID int64, attempt 
 	}
 
 	prefix := fmt.Sprintf("hls/%d/", trackID)
-	err = filepath.Walk(outputDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.IsDir() {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(outputDir, path)
-		if err != nil {
-			return err
-		}
-		key := prefix + filepath.ToSlash(rel)
-		contentType := "application/octet-stream"
-		switch strings.ToLower(filepath.Ext(rel)) {
-		case ".m3u8":
-			contentType = "application/vnd.apple.mpegurl"
-		case ".aac":
-			contentType = "audio/aac"
-		case ".ts":
-			contentType = "video/mp2t"
-		}
-		return w.Store.Upload(ctx, w.MediaBucket, key, contentType, data)
+	err = uploadHLS(ctx, outputDir, func(ctx context.Context, rel, mime string, data []byte) error {
+		return w.Store.Upload(ctx, w.MediaBucket, prefix+rel, mime, data)
 	})
 	if err != nil {
 		slog.Error("transcode failed", "track_id", trackID, "err", err)
@@ -190,6 +167,79 @@ func transcodeHLS(ctx context.Context, input, output string) error {
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("ffmpeg failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Bound R2 requests per track. Publish playlists only after their dependencies.
+func uploadHLS(ctx context.Context, root string, put func(context.Context, string, string, []byte) error) error {
+	var phases [3][]string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		phase := 0
+		if rel == "master.m3u8" {
+			phase = 2
+		} else if filepath.Ext(rel) == ".m3u8" {
+			phase = 1
+		}
+		phases[phase] = append(phases[phase], rel)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(phases[0]) == 0 || len(phases[1]) == 0 || len(phases[2]) != 1 {
+		return errors.New("incomplete HLS output")
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	for _, files := range phases {
+		jobs := make(chan string, len(files))
+		for _, rel := range files {
+			jobs <- rel
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range min(16, len(files)) {
+			wg.Go(func() {
+				for rel := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					data, err := os.ReadFile(filepath.Join(root, rel))
+					if err != nil {
+						cancel(err)
+						return
+					}
+					mime := "application/octet-stream"
+					switch filepath.Ext(rel) {
+					case ".m3u8":
+						mime = "application/vnd.apple.mpegurl"
+					case ".ts":
+						mime = "video/mp2t"
+					case ".aac":
+						mime = "audio/aac"
+					}
+					if err = put(ctx, filepath.ToSlash(rel), mime, data); err != nil {
+						cancel(err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }

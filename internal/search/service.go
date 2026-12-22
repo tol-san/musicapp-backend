@@ -10,8 +10,11 @@ import (
 	"musicapp/internal/trackinfo"
 )
 
-// Service executes catalog searches against MySQL using case-insensitive substring and prefix ranking.
-type Service struct{ db *storedb.Pool }
+// Service ranks catalog matches with optional Meilisearch and hydrates them from MySQL.
+type Service struct {
+	db    *storedb.Pool
+	meili *meili
+}
 
 // NewService creates a new search Service backed by db.
 func NewService(db *storedb.Pool) *Service { return &Service{db: db} }
@@ -43,6 +46,11 @@ func escapeLike(s string) string {
 
 // Search queries ready tracks, artists, and albums matching q, returning up to limit hits per category.
 func (s *Service) Search(ctx context.Context, q string, limit int) (Results, error) {
+	if s.meili != nil && s.meili.ready.Load() {
+		if ids, err := s.meili.lookup(ctx, q, limit); err == nil {
+			return s.ranked(ctx, ids)
+		}
+	}
 	like := "%" + escapeLike(q) + "%"
 	res := Results{Tracks: []json.RawMessage{}, Artists: []ArtistHit{}, Albums: []AlbumHit{}}
 
@@ -76,15 +84,8 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	if err != nil {
 		return res, err
 	}
-	defer ar.Close()
-	for ar.Next() {
-		var h ArtistHit
-		if err := ar.Scan(&h.ID, &h.Name, &h.ImageURL); err != nil {
-			return res, err
-		}
-		res.Artists = append(res.Artists, h)
-	}
-	if err := ar.Err(); err != nil {
+	res.Artists, err = storedb.CollectRows(ar, storedb.RowToStructByPos[ArtistHit])
+	if err != nil {
 		return res, err
 	}
 
@@ -92,18 +93,40 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	al, err := s.db.Query(ctx, `
 		SELECT al.id, al.title, ar.name, al.cover_url
 		FROM albums al JOIN artists ar ON ar.id = al.artist_id
-		WHERE al.published_at IS NOT NULL AND (al.title COLLATE utf8mb4_0900_as_ci LIKE $2) AND (ar.owner_id IS NULL OR EXISTS (SELECT 1 FROM published_tracks WHERE album_id=al.id))
+		WHERE `+albumVisibility+` AND al.title COLLATE utf8mb4_0900_as_ci LIKE $2
 		ORDER BY (LOCATE(LOWER($1),LOWER(al.title))=1) DESC, al.id LIMIT $3`, q, like, limit)
 	if err != nil {
 		return res, err
 	}
-	defer al.Close()
-	for al.Next() {
-		var h AlbumHit
-		if err := al.Scan(&h.ID, &h.Title, &h.Artist, &h.CoverURL); err != nil {
-			return res, err
-		}
-		res.Albums = append(res.Albums, h)
+	res.Albums, err = storedb.CollectRows(al, storedb.RowToStructByPos[AlbumHit])
+	return res, err
+}
+
+// Recheck visibility and hydrate personalized cards from MySQL in hit order.
+func (s *Service) ranked(ctx context.Context, ids [3][]int64) (Results, error) {
+	const hits = ` JSON_TABLE($2, '$[*]' COLUMNS (pos FOR ORDINALITY, id BIGINT PATH '$')) AS hits `
+	var res Results
+	user := auth.UserFrom(ctx).ID
+	rows, err := s.db.Query(ctx, "SELECT "+trackinfo.Card+" FROM "+hits+" JOIN published_tracks t ON t.id=hits.id ORDER BY hits.pos", user, ids[0])
+	if err != nil {
+		return res, err
 	}
-	return res, al.Err()
+	res.Tracks, err = storedb.CollectRows(rows, storedb.RowTo[json.RawMessage])
+	if err != nil {
+		return res, err
+	}
+	rows, err = s.db.Query(ctx, "SELECT a.id,a.name,a.image_url FROM "+hits+" JOIN artists a ON a.id=hits.id ORDER BY hits.pos", user, ids[1])
+	if err != nil {
+		return res, err
+	}
+	res.Artists, err = storedb.CollectRows(rows, storedb.RowToStructByPos[ArtistHit])
+	if err != nil {
+		return res, err
+	}
+	rows, err = s.db.Query(ctx, "SELECT al.id,al.title,ar.name,al.cover_url FROM "+hits+" JOIN albums al ON al.id=hits.id JOIN artists ar ON ar.id=al.artist_id WHERE "+albumVisibility+" ORDER BY hits.pos", user, ids[2])
+	if err != nil {
+		return res, err
+	}
+	res.Albums, err = storedb.CollectRows(rows, storedb.RowToStructByPos[AlbumHit])
+	return res, err
 }

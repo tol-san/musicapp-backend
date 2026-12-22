@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"musicapp/internal/catalog"
 	"musicapp/internal/media"
@@ -15,6 +17,8 @@ import (
 )
 
 func main() {
+	drain := flag.Bool("drain", false, "help the active worker until the transcode queue empties, without running cleanup")
+	flag.Parse()
 	cfg := config.Load()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -56,6 +60,26 @@ func main() {
 		log.Fatal("start worker: ", err)
 	}
 
+	if *drain {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		defer jobClient.Stop(context.Background())
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				var pending int
+				if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM transcode_jobs").Scan(&pending); err != nil {
+					log.Print(err)
+					continue
+				}
+				if pending == 0 {
+					return
+				}
+			}
+		}
+	}
 	cleanup := media.Cleanup{DB: pool, Queue: jobClient, Store: store, OriginalsBucket: cfg.OriginalsBucket, MediaBucket: cfg.MediaBucket}
 	done := make(chan struct{})
 	go func() { defer close(done); cleanup.Run(ctx) }()

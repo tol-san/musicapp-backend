@@ -42,13 +42,17 @@ elif [[ $previous == mysql-v1 ]]; then
   echo "Specify the Docker Hub username for the first published release" >&2
   exit 2
 fi
+if ! grep -q '^MEILI_MASTER_KEY=' "$candidate"; then
+  key=$(openssl rand -hex 32)
+  printf '\nMEILI_MASTER_KEY=%s\n' "$key" >> "$candidate"
+fi
 env_file=$candidate
 compose config --quiet
 if grep -Eiq '^[[:space:]]*(export[[:space:]]+)?SMTP_FROM[[:space:]]*=.*@yourdomain[.]com([^[:alnum:].-]|$)' "$env_file"; then
   echo "Replace SMTP_FROM in .env.production with a sender on a verified domain before deploying." >&2
   exit 1
 fi
-compose pull api worker
+compose pull api worker meilisearch
 
 echo "Backing up MySQL to $backup"
 cp .env.production "$backup/.env.production"

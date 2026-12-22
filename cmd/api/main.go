@@ -130,7 +130,11 @@ func main() {
 	authH := auth.NewHandler(authSvc, googleVerifier)
 	authH.Routes(r)
 
-	search.NewHandler(search.NewService(pool)).Routes(r, authH.RequireAuth)
+	searchSvc := search.NewService(pool)
+	if cfg.MeiliURL != "" {
+		searchSvc.StartMeili(ctx, cfg.MeiliURL, cfg.MeiliAPIKey)
+	}
+	search.NewHandler(searchSvc).Routes(r, authH.RequireAuth)
 
 	signer, err := media.NewSigner(cfg.MediaCDNURL, cfg.MediaSigningSecret)
 	if err != nil {

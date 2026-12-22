@@ -9,6 +9,8 @@ import (
 )
 
 type Config struct {
+	MeiliURL         string
+	MeiliAPIKey      string
 	Addr             string
 	DatabaseURL      string
 	RedisURL         string
@@ -37,6 +39,8 @@ func Load() Config {
 	_ = godotenv.Load()
 
 	return Config{
+		MeiliURL:         os.Getenv("MEILI_URL"),
+		MeiliAPIKey:      os.Getenv("MEILI_API_KEY"),
 		Addr:             get("ADDR", ":8080"),
 		DatabaseURL:      must("DATABASE_URL"),
 		TrustedProxyCIDR: os.Getenv("TRUSTED_PROXY_CIDR"),

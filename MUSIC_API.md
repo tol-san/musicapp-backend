@@ -287,3 +287,26 @@ Run the Home test against a fresh, disposable database migrated through 16 and a
 ```sh
 HOME_TEST_DATABASE_URL="$TEST_DATABASE_URL" TEST_REDIS_URL=redis://127.0.0.1:6379/15 go test -count=1 -run TestHomeFeed ./internal/catalog
 ```
+
+## Catalog search on a single EC2 host
+
+Authenticated `GET /search?q=...&limit=20` returns tracks, artists and albums.
+The API uses Meilisearch for ranking and MySQL for publication checks and
+viewer-specific track cards. Until initial indexing succeeds or if search
+requests fail, the API uses its existing MySQL substring search.
+
+- Compose runs Meilisearch privately at `http://meilisearch:7700` with one CPU,
+  2 GiB RAM and the persistent `meilidata` volume. No inbound port is needed.
+- Set `MEILI_MASTER_KEY` in the host's private `.env.production` using
+  `openssl rand -hex 32`. Keep the same value across restarts. The release
+  script generates one when absent. The API defaults to that key unless
+  `MEILI_API_KEY` is provided with access to search, read/write/delete documents,
+  create indexes and read tasks on tracks, artists and albums.
+- For the first deployment back up the existing Compose and environment files,
+  install the updated Compose file and deploy script together, then deploy the
+  matching API release. Check `docker compose --env-file .env.production logs
+  --tail=50 api meilisearch` for `Meilisearch indexes ready` and check API health.
+- A single API process compares the full test catalog with stored documents on
+  startup and 30 seconds after each pass. Only changes and deletions are sent.
+  This is designed for a small test catalog. Switch to incremental change
+  tracking before importing a large catalog. MySQL remains the source of truth.

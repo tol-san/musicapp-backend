@@ -27,6 +27,21 @@ services:
       - caddy_data:/data
       - caddy_config:/config
 
+  meilisearch:
+    image: getmeili/meilisearch:v1.60.2
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 2g
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?Set MEILI_MASTER_KEY}
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_MAX_INDEXING_MEMORY: 768MiB
+      MEILI_MAX_INDEXING_THREADS: "1"
+    volumes:
+      - meilidata:/meili_data
+    networks: [backend]
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -79,6 +94,8 @@ services:
     init: true
     environment:
       <<: *app-env
+      MEILI_URL: http://meilisearch:7700
+      MEILI_API_KEY: ${MEILI_API_KEY:-${MEILI_MASTER_KEY:?Set MEILI_MASTER_KEY}}
       ADDR: ":8080"
       REDIS_URL: redis://redis:6379/0
       TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-}
@@ -93,6 +110,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
+      meilisearch:
+        condition: service_started
       redis:
         condition: service_healthy
       migrate:
@@ -113,6 +132,7 @@ services:
 
 volumes:
   mysqldata:
+  meilidata:
   caddy_data:
   caddy_config:
 

@@ -73,6 +73,8 @@ for failure in pull backup migrate health; do
   fi
 done
 FAIL= "$tmp/deploy.sh" 1.0.2
+grep -Eq "^MEILI_MASTER_KEY=[0-9a-f]{64}$" "$tmp/.env.production"
+grep -q "pull api worker meilisearch" "$LOG"
 grep -qx 'APP_VERSION=1.0.2' "$tmp/.env.production"
 printf 'APP_VERSION=mysql-v1\nDOCKERHUB_USERNAME=musicapp-local\n' > "$tmp/.env.production"
 if FAIL=pull "$tmp/deploy.sh" 1.0.2 mrtol >/dev/null 2>&1; then exit 1; fi
