@@ -68,8 +68,8 @@ func (s *Service) ranking(ctx context.Context, name, query string, args ...any) 
 	return data, err
 }
 
-const chartItems = `SELECT ` + trackinfo.Card + ` || jsonb_build_object('plays',ranked.plays)
- FROM jsonb_to_recordset($2::jsonb) AS ranked(id bigint,plays bigint)
+const chartItems = `SELECT JSON_MERGE_PRESERVE(` + trackinfo.Card + `,JSON_OBJECT('plays',ranked.plays))
+ FROM JSON_TABLE($2,'$[*]' COLUMNS(id BIGINT PATH '$.id',plays BIGINT PATH '$.plays')) ranked
  JOIN published_tracks t ON t.id=ranked.id ORDER BY ranked.plays DESC,t.id DESC LIMIT $3 OFFSET $4`
 
 func (s *Service) chartRanks(ctx context.Context, trending bool, market string) (json.RawMessage, error) {
@@ -77,10 +77,10 @@ func (s *Service) chartRanks(ctx context.Context, trending bool, market string) 
 	if trending {
 		name = "trending:" + market
 	}
-	return s.ranking(ctx, name, `SELECT coalesce(jsonb_agg(ranked),'[]') FROM (
+	return s.ranking(ctx, name, `SELECT coalesce(JSON_ARRAYAGG(JSON_OBJECT('id',ranked.id,'plays',ranked.plays)),JSON_ARRAY()) FROM (
  SELECT t.id,count(*) AS plays FROM plays p JOIN published_tracks t ON t.id=p.track_id
- WHERE (NOT $1::boolean OR p.played_at>now()-interval '24 hours')
- AND ($2::text='' OR p.country_code=$2)
+ WHERE (NOT $1 OR p.played_at>now(6)-INTERVAL 24 hour)
+ AND ($2='' OR p.country_code=$2)
  GROUP BY t.id ORDER BY plays DESC,t.id DESC LIMIT 50) ranked`, trending, market)
 }
 
@@ -111,15 +111,15 @@ func (s *Service) chart(trending bool) http.HandlerFunc {
 
 func (s *Service) artist(w http.ResponseWriter, r *http.Request) {
 	artistID := id(r)
-	ranks, err := s.ranking(r.Context(), fmt.Sprintf("artist:%d", artistID), `SELECT coalesce(jsonb_agg(ranked.id),'[]') FROM (
+	ranks, err := s.ranking(r.Context(), fmt.Sprintf("artist:%d", artistID), `SELECT coalesce(JSON_ARRAYAGG(ranked.id),JSON_ARRAY()) FROM (
  SELECT t.id FROM published_tracks t JOIN track_artists ta ON ta.track_id=t.id
  WHERE ta.artist_id=$1 ORDER BY published_at DESC,t.id DESC LIMIT 50) ranked`, artistID)
 	if err != nil {
 		respond(w, 0, nil, err)
 		return
 	}
-	s.one(w, r, `SELECT `+artistJSON+` || jsonb_build_object('tracks',coalesce((
- SELECT jsonb_agg(`+trackinfo.Card+` ORDER BY t.published_at DESC,t.id DESC)
- FROM published_tracks t WHERE t.id IN (SELECT value::bigint FROM jsonb_array_elements_text($3::jsonb))
- ),'[]')) FROM artists a WHERE a.id=$2`, uid(r), artistID, ranks)
+	s.one(w, r, `SELECT JSON_MERGE_PRESERVE(`+artistJSON+`,JSON_OBJECT('tracks',coalesce((
+ SELECT CAST(CONCAT('[',GROUP_CONCAT(`+trackinfo.Card+` ORDER BY t.published_at DESC,t.id DESC),']') AS JSON)
+ FROM published_tracks t WHERE t.id IN (SELECT j.id FROM JSON_TABLE($3,'$[*]' COLUMNS(id BIGINT PATH '$')) j)
+ ),JSON_ARRAY()))) FROM artists a WHERE a.id=$2`, uid(r), artistID, ranks)
 }

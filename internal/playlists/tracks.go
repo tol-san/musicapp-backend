@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/jackc/pgx/v5"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 type operation int
@@ -47,15 +47,15 @@ func (h Handler) change(op operation) http.HandlerFunc {
 		}
 		ctx := r.Context()
 		id := param(r, "id")
-		err := pgx.BeginFunc(ctx, h.DB, func(tx pgx.Tx) error {
+		err := storedb.BeginFunc(ctx, h.DB, func(tx storedb.Tx) error {
 			// Serialize all edits on the parent. The updated_at trigger runs here,
 			// and any validation failure rolls back this touch as well.
-			tag, err := tx.Exec(ctx, "UPDATE playlists SET updated_at=now() WHERE id=$1 AND user_id=$2", id, user(r))
+			tag, err := tx.Exec(ctx, "UPDATE playlists SET updated_at=now(6) WHERE id=$1 AND user_id=$2", id, user(r))
 			if err != nil {
 				return err
 			}
 			if tag.RowsAffected() == 0 {
-				return pgx.ErrNoRows
+				return storedb.ErrNoRows
 			}
 			switch op {
 			case add:
@@ -70,11 +70,14 @@ func (h Handler) change(op operation) http.HandlerFunc {
 	}
 }
 
-func appendTrack(ctx context.Context, tx pgx.Tx, id, track int64) error {
+func appendTrack(ctx context.Context, tx storedb.Tx, id, track int64) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO playlist_tracks(playlist_id,track_id,position)
  SELECT $1,id,(SELECT coalesce(max(position),-1)+1 FROM playlist_tracks WHERE playlist_id=$1)
  FROM published_tracks WHERE id=$2
- ON CONFLICT (playlist_id,track_id) DO NOTHING`, id, track)
+`, id, track)
+	if storedb.Duplicate(err) {
+		return errDuplicate
+	}
 	if err != nil {
 		return err
 	}
@@ -82,27 +85,30 @@ func appendTrack(ctx context.Context, tx pgx.Tx, id, track int64) error {
 		return nil
 	}
 	var exists bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM published_tracks WHERE id=$1)", track).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM published_tracks WHERE id=$1)", track).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
-		return pgx.ErrNoRows
+		return storedb.ErrNoRows
 	}
 	return errDuplicate
 }
 
-func removeTrack(ctx context.Context, tx pgx.Tx, id, track int64) error {
+func removeTrack(ctx context.Context, tx storedb.Tx, id, track int64) error {
 	var pos int
-	if err := tx.QueryRow(ctx, "DELETE FROM playlist_tracks WHERE playlist_id=$1 AND track_id=$2 RETURNING position", id, track).Scan(&pos); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT position FROM playlist_tracks WHERE playlist_id=$1 AND track_id=$2 FOR UPDATE", id, track).Scan(&pos); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, "UPDATE playlist_tracks SET position=position-1 WHERE playlist_id=$1 AND position>$2", id, pos)
+	if _, err := tx.Exec(ctx, "DELETE FROM playlist_tracks WHERE playlist_id=$1 AND track_id=$2", id, track); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "UPDATE playlist_tracks SET position=position-1 WHERE playlist_id=$1 AND position>$2 ORDER BY position", id, pos)
 	return err
 }
 
 // Preserve the slots of tracks that have since gone private. The client only
 // sees published tracks and must supply a complete permutation of those IDs.
-func reorderTracks(ctx context.Context, tx pgx.Tx, id int64, order []int64) error {
+func reorderTracks(ctx context.Context, tx storedb.Tx, id int64, order []int64) error {
 	rows, err := tx.Query(ctx, `SELECT pt.track_id,pt.position FROM playlist_tracks pt
  JOIN published_tracks t ON t.id=pt.track_id WHERE pt.playlist_id=$1 ORDER BY pt.position`, id)
 	if err != nil {
@@ -132,8 +138,22 @@ func reorderTracks(ctx context.Context, tx pgx.Tx, id int64, order []int64) erro
 		}
 		delete(remaining, track)
 	}
-	_, err = tx.Exec(ctx, `UPDATE playlist_tracks pt SET position=m.pos
- FROM unnest($2::bigint[],$3::int[]) AS m(track_id,pos)
- WHERE pt.playlist_id=$1 AND pt.track_id=m.track_id`, id, order, positions)
-	return err
+	if len(order) == 0 {
+		return nil
+	}
+	var offset int64
+	if err := tx.QueryRow(ctx, "SELECT MAX(position)+1 FROM playlist_tracks WHERE playlist_id=$1", id).Scan(&offset); err != nil {
+		return err
+	}
+	for i, track := range order {
+		if _, err = tx.Exec(ctx, "UPDATE playlist_tracks SET position=$3 WHERE playlist_id=$1 AND track_id=$2", id, track, offset+int64(i)); err != nil {
+			return err
+		}
+	}
+	for i, track := range order {
+		if _, err = tx.Exec(ctx, "UPDATE playlist_tracks SET position=$3 WHERE playlist_id=$1 AND track_id=$2", id, track, positions[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

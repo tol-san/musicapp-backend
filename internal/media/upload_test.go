@@ -18,11 +18,10 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/platform/queue"
 	"musicapp/internal/platform/storage"
 	"musicapp/internal/search"
@@ -62,7 +61,7 @@ func TestSigner(t *testing.T) {
 func TestUpload(t *testing.T) {
 	dbURL, endpoint := os.Getenv("MEDIA_TEST_DATABASE_URL"), os.Getenv("MEDIA_TEST_ENDPOINT")
 	if dbURL == "" || endpoint == "" {
-		t.Skip("requires disposable migrated PostgreSQL and S3-compatible storage")
+		t.Skip("requires disposable migrated MySQL and S3-compatible storage")
 	}
 	ctx := t.Context()
 	check := func(err error) {
@@ -71,7 +70,7 @@ func TestUpload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := pgxpool.New(ctx, dbURL)
+	db, err := storedb.Connect(ctx, dbURL)
 	check(err)
 	defer db.Close()
 	store, err := storage.New(ctx, storage.Config{Endpoint: endpoint, AccessKey: "localtest", SecretKey: "localtestonly", Region: "us-east-1"})
@@ -122,6 +121,12 @@ func TestUpload(t *testing.T) {
 	}
 	var album catalog.Album
 	check(json.Unmarshal(request(other, "POST", "/albums", `{"title":"Other album"}`, 201), &album))
+	var cancelled UploadTicket
+	check(json.Unmarshal(request(owner, "POST", "/uploads", body, 201), &cancelled))
+	request(other, "DELETE", "/uploads/"+cancelled.ID, "", 404)
+	request(owner, "DELETE", "/uploads/"+cancelled.ID, "", 204)
+	request(owner, "DELETE", "/uploads/"+cancelled.ID, "", 204)
+	request(owner, "POST", "/tracks", fmt.Sprintf(`{"upload_id":"%s","title":"Cancelled","rights_confirmed":true}`, cancelled.ID), 404)
 	var ticket UploadTicket
 	check(json.Unmarshal(request(owner, "POST", "/uploads", body, 201), &ticket))
 	u, err := url.Parse(ticket.URL)
@@ -164,12 +169,23 @@ func TestUpload(t *testing.T) {
 		t.Fatal("duplicate track")
 	}
 	path := fmt.Sprintf("/tracks/%d", track.ID)
+	request(owner, "DELETE", "/uploads/"+ticket.ID, "", 404)
+	request(owner, "DELETE", path+"?only_failed=true", "", 404)
+	request(other, "POST", path+"/retry", "", 404)
+	request(owner, "POST", path+"/retry", "", 409)
+	// Simulate a terminal failure before starting the real worker.
+	_, err = db.Exec(ctx, `DELETE FROM transcode_jobs WHERE track_id=$1`, fmt.Sprint(track.ID))
+	check(err)
+	_, err = cat.BeginProcessing(ctx, track.ID)
+	check(err)
+	check(cat.Failed(ctx, track.ID))
+	request(owner, "POST", path+"/retry", "", 202)
+	request(owner, "POST", path+"/retry", "", 409)
 	request(owner, "POST", path+"/publish", "", 409)
 	request(owner, "GET", path+"/stream", "", 409)
 	request(other, "GET", path, "", 404)
 	request(other, "POST", path+"/publish", "", 404)
-	workers := river.NewWorkers()
-	river.AddWorker(workers, &TranscodeTrackWorker{Catalog: cat, Store: store, OriginalsBucket: originals, MediaBucket: media})
+	workers := &TranscodeTrackWorker{Catalog: cat, Store: store, OriginalsBucket: originals, MediaBucket: media}
 	worker, err := queue.New(ctx, db, workers)
 	check(err)
 	check(worker.Start(ctx))
@@ -226,14 +242,14 @@ func TestUpload(t *testing.T) {
 	request(owner, "POST", "/uploads", body, 201)
 	request(owner, "POST", "/uploads", body, 201)
 	request(owner, "POST", "/uploads", body, 429)
-	_, err = db.Exec(ctx, "UPDATE uploads SET expires_at=now()-interval '2 hours' WHERE user_id=(SELECT owner_id FROM tracks WHERE id=$1)", track.ID)
+	_, err = db.Exec(ctx, "UPDATE uploads SET expires_at=now(6)-INTERVAL 2 hour WHERE user_id=(SELECT owner_id FROM tracks WHERE id=$1)", track.ID)
 	check(err)
-	_, err = db.Exec(ctx, "UPDATE tracks SET removed_at=now()-interval '2 hours' WHERE id=$1", track.ID)
+	_, err = db.Exec(ctx, "UPDATE tracks SET removed_at=now(6)-INTERVAL 2 hour WHERE id=$1", track.ID)
 	check(err)
 	check((Cleanup{DB: db, Store: store, OriginalsBucket: originals, MediaBucket: media}).sweep(ctx))
 	var cleaned int
 	check(db.QueryRow(ctx, "SELECT count(*) FROM uploads WHERE user_id=(SELECT owner_id FROM tracks WHERE id=$1) AND cleaned_at IS NOT NULL", track.ID).Scan(&cleaned))
-	if cleaned != 3 {
+	if cleaned != 4 {
 		t.Fatalf("cleaned %d tickets", cleaned)
 	}
 	if _, err := store.Head(ctx, media, prefix+"master.m3u8"); !storage.IsNotFound(err) {

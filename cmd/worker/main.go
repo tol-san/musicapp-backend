@@ -6,12 +6,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/riverqueue/river"
-
 	"musicapp/internal/catalog"
 	"musicapp/internal/media"
 	"musicapp/internal/platform/config"
-	"musicapp/internal/platform/db"
+	db "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/platform/queue"
 	"musicapp/internal/platform/storage"
 )
@@ -43,28 +41,27 @@ func main() {
 		log.Fatal("ensure media bucket: ", err)
 	}
 
-	workers := river.NewWorkers()
-	river.AddWorker(workers, &media.TranscodeTrackWorker{
+	workers := &media.TranscodeTrackWorker{
 		Catalog:         catalog.New(pool),
 		Store:           store,
 		OriginalsBucket: cfg.OriginalsBucket,
 		MediaBucket:     cfg.MediaBucket,
-	})
+	}
 
-	riverClient, err := queue.New(ctx, pool, workers)
+	jobClient, err := queue.New(ctx, pool, workers)
 	if err != nil {
 		log.Fatal("initialize queue: ", err)
 	}
-	if err := riverClient.Start(ctx); err != nil {
+	if err := jobClient.Start(ctx); err != nil {
 		log.Fatal("start worker: ", err)
 	}
 
-	cleanup := media.Cleanup{DB: pool, Store: store, OriginalsBucket: cfg.OriginalsBucket, MediaBucket: cfg.MediaBucket}
+	cleanup := media.Cleanup{DB: pool, Queue: jobClient, Store: store, OriginalsBucket: cfg.OriginalsBucket, MediaBucket: cfg.MediaBucket}
 	done := make(chan struct{})
 	go func() { defer close(done); cleanup.Run(ctx) }()
 	<-ctx.Done()
 	<-done
-	if err := riverClient.Stop(context.Background()); err != nil {
+	if err := jobClient.Stop(context.Background()); err != nil {
 		log.Fatal("stop worker: ", err)
 	}
 }

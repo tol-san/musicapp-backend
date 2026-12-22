@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -13,38 +14,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/riverqueue/river"
+	"musicapp/internal/platform/queue"
 
 	"musicapp/internal/catalog"
 	"musicapp/internal/platform/storage"
 )
 
-type TranscodeTrackArgs struct {
-	TrackID int64 `json:"track_id"`
-}
-
-func (TranscodeTrackArgs) Kind() string { return "transcode_track" }
-
 type TranscodeTrackWorker struct {
-	river.WorkerDefaults[TranscodeTrackArgs]
 	Catalog         *catalog.Service
 	Store           *storage.Client
 	OriginalsBucket string
 	MediaBucket     string
 }
 
-func (w *TranscodeTrackWorker) Timeout(*river.Job[TranscodeTrackArgs]) time.Duration {
-	return 15 * time.Minute
-}
-
-func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[TranscodeTrackArgs]) error {
-	trackID := job.Args.TrackID
+func (w *TranscodeTrackWorker) Work(ctx context.Context, trackID int64, attempt int) error {
 
 	originalKey, err := w.Catalog.BeginProcessing(ctx, trackID)
 	if err != nil || originalKey == "" {
 		return err
 	}
-	markFailed := func() {
+	markFailed := func(permanent bool) {
+		if !permanent && attempt < queue.MaxAttempts {
+			return
+		}
 		failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := w.Catalog.Failed(failCtx, trackID); err != nil {
@@ -53,38 +45,42 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 	}
 	original, err := w.Store.Download(ctx, w.OriginalsBucket, originalKey)
 	if err != nil {
-		markFailed()
+		markFailed(false)
 		return err
 	}
 
 	dir, err := os.MkdirTemp("", fmt.Sprintf("musicapp-track-%d-", trackID))
 	if err != nil {
-		markFailed()
+		markFailed(false)
 		return err
 	}
 	defer os.RemoveAll(dir)
 
 	originalPath := filepath.Join(dir, "original")
 	if err := os.WriteFile(originalPath, original, 0o600); err != nil {
-		markFailed()
+		markFailed(false)
 		return err
 	}
 
 	duration, err := probeDuration(ctx, originalPath)
 	if err != nil {
 		slog.Error("probe failed", "track_id", trackID, "err", err)
-		markFailed()
-		return river.JobCancel(err)
+		if !errors.Is(err, errInvalidAudio) {
+			markFailed(false)
+			return err
+		}
+		markFailed(true)
+		return queue.ErrPermanent
 	}
 
 	outputDir := filepath.Join(dir, "hls")
 	if err := os.MkdirAll(outputDir, 0o700); err != nil {
-		markFailed()
+		markFailed(false)
 		return err
 	}
 	if err := transcodeHLS(ctx, originalPath, outputDir); err != nil {
 		slog.Error("transcode failed", "track_id", trackID, "err", err)
-		markFailed()
+		markFailed(false)
 		return err
 	}
 
@@ -118,19 +114,21 @@ func (w *TranscodeTrackWorker) Work(ctx context.Context, job *river.Job[Transcod
 	})
 	if err != nil {
 		slog.Error("transcode failed", "track_id", trackID, "err", err)
-		markFailed()
+		markFailed(false)
 		return err
 	}
 
 	manifestKey := prefix + "master.m3u8"
 	if err := w.Catalog.Ready(ctx, trackID, duration, manifestKey); err != nil {
-		markFailed()
+		markFailed(false)
 		return err
 	}
 
 	slog.Info("track transcoded", "track_id", trackID, "duration_sec", duration)
 	return nil
 }
+
+var errInvalidAudio = errors.New("invalid audio")
 
 const audioFormats = "mp3,wav,flac,mov,mp4,m4a,3gp,3g2,mj2,aac,ogg"
 
@@ -143,6 +141,10 @@ func probeDuration(ctx context.Context, path string) (int, error) {
 	)
 	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() > 0 {
+			return 0, fmt.Errorf("%w: ffprobe rejected input: %v", errInvalidAudio, err)
+		}
 		return 0, fmt.Errorf("ffprobe failed: %w", err)
 	}
 
@@ -159,7 +161,7 @@ func probeDuration(ctx context.Context, path string) (int, error) {
 	}
 	duration, err := strconv.ParseFloat(result.Format.Duration, 64)
 	if err != nil || math.IsNaN(duration) || duration < 0.5 || duration > 900 || len(result.Streams) != 1 || result.Streams[0].Type != "audio" {
-		return 0, fmt.Errorf("invalid media duration")
+		return 0, fmt.Errorf("%w: invalid media duration", errInvalidAudio)
 	}
 	return int(duration + 0.5), nil
 }

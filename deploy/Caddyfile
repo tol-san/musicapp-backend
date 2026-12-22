@@ -1,0 +1,16 @@
+{
+	admin off
+}
+
+n7.santol.me {
+	encode zstd gzip
+	request_body {
+		max_size 100MiB
+	}
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Real-IP {remote_host}
+		transport http {
+			response_header_timeout 120s
+		}
+	}
+}

@@ -13,22 +13,22 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 type Handler struct {
-	DB    *pgxpool.Pool
+	DB    *storedb.Pool
 	Cache *cache.Store
 }
 
 func (h Handler) Routes(r chi.Router) {
 	r.Post("/plays", h.play)
 	r.Get("/me/analytics", h.creator)
+	r.Get("/me/analytics/audience", h.audience)
 	r.Get("/me/recently-played", h.history(true))
 	r.Get("/me/history", h.history(false))
 	r.Post("/reports", h.report)
@@ -59,7 +59,7 @@ func (h Handler) play(w http.ResponseWriter, r *http.Request) {
 	}
 	counted, err := h.record(r.Context(), auth.UserFrom(r.Context()).ID, in.Track, in.Seconds, country)
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, storedb.ErrNoRows):
 		httpx.Error(w, 404, "track unavailable")
 	case errors.Is(err, errTooShort):
 		httpx.Error(w, 422, err.Error())
@@ -85,7 +85,7 @@ func (h Handler) record(ctx context.Context, uid, track int64, seconds int, coun
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,1))", pair); err != nil {
+	if _, err = tx.Exec(ctx, "INSERT INTO transaction_locks VALUES (UNHEX(SHA2(CONCAT('play:', $1),256))) ON DUPLICATE KEY UPDATE lock_key=lock_key", pair); err != nil {
 		return false, err
 	}
 	var duration int
@@ -97,7 +97,7 @@ func (h Handler) record(ctx context.Context, uid, track int64, seconds int, coun
 	}
 	var last *time.Time
 	var now time.Time
-	if err = tx.QueryRow(ctx, `SELECT clock_timestamp(),max(played_at) FROM plays WHERE user_id=$1 AND track_id=$2`, uid, track).Scan(&now, &last); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT now(6),max(played_at) FROM plays WHERE user_id=$1 AND track_id=$2`, uid, track).Scan(&now, &last); err != nil {
 		return false, err
 	}
 	counted := last == nil || now.Sub(*last) >= playWindow
@@ -132,7 +132,11 @@ func (h Handler) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag, err := h.DB.Exec(r.Context(), `INSERT INTO reports(reporter_id,track_id,reason)
- SELECT $1,id,$3 FROM published_tracks WHERE id=$2 ON CONFLICT DO NOTHING`, uid, in.Track, strings.TrimSpace(in.Reason))
+ SELECT $1,id,$3 FROM published_tracks WHERE id=$2`, uid, in.Track, strings.TrimSpace(in.Reason))
+	if storedb.Duplicate(err) {
+		err = nil
+		tag = 0
+	}
 	if err != nil {
 		slog.Error("report", "err", err)
 		httpx.Error(w, 500, "internal error")

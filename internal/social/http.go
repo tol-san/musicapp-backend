@@ -8,14 +8,13 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
-type Handler struct{ DB *pgxpool.Pool }
+type Handler struct{ DB *storedb.Pool }
 
 func (h Handler) Routes(r chi.Router) {
 	r.Post("/artists/{id}/follow", h.follow)
@@ -34,13 +33,9 @@ func (h Handler) follow(w http.ResponseWriter, r *http.Request) {
 		_, err = h.DB.Exec(r.Context(), "DELETE FROM artist_follows WHERE user_id=$1 AND artist_id=$2", uid, id)
 	} else {
 		// Retrying a follow preserves the original timestamp and list order.
-		var found bool
-		err = h.DB.QueryRow(r.Context(), `
- WITH target AS (SELECT id FROM artists WHERE id=$2),
- inserted AS (INSERT INTO artist_follows(user_id,artist_id)
-              SELECT $1,id FROM target ON CONFLICT DO NOTHING)
- SELECT EXISTS(SELECT FROM target)`, uid, id).Scan(&found)
-		if err == nil && !found {
+		var result storedb.Result
+		result, err = h.DB.Exec(r.Context(), `INSERT INTO artist_follows(user_id,artist_id) SELECT $1,id FROM artists WHERE id=$2 ON DUPLICATE KEY UPDATE followed_at=artist_follows.followed_at`, uid, id)
+		if err == nil && result == 0 {
 			httpx.Error(w, 404, "artist not found")
 			return
 		}
@@ -74,7 +69,7 @@ func (h Handler) following(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
-	artists, err := pgx.CollectRows(rows, pgx.RowToStructByPos[followedArtist])
+	artists, err := storedb.CollectRows(rows, storedb.RowToStructByPos[followedArtist])
 	if err != nil {
 		failure(w, err)
 		return

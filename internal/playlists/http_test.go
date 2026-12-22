@@ -12,10 +12,10 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 func TestLibrary(t *testing.T) {
@@ -30,7 +30,7 @@ func TestLibrary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := pgxpool.New(ctx, url)
+	db, err := storedb.Connect(ctx, url)
 	check(err)
 	defer db.Close()
 	svc := auth.NewService(db, nil, "test")
@@ -58,8 +58,8 @@ func TestLibrary(t *testing.T) {
 	}
 	song := func() int64 {
 		var id int64
-		check(db.QueryRow(ctx, `INSERT INTO tracks(title,duration_sec,status,original_key,hls_manifest_key,visibility,published_at)
- VALUES('Song',60,'ready',$1,'manifest','public',now()) RETURNING id`, rand.Text()).Scan(&id))
+		check(db.InsertID(ctx, `INSERT INTO tracks(title,duration_sec,status,original_key,hls_manifest_key,visibility,published_at)
+ VALUES('Song',60,'ready',$1,'manifest','public',now(6))`, rand.Text()).Scan(&id))
 		return id
 	}
 	x, y, z := song(), song(), song()

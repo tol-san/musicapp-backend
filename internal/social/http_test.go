@@ -11,11 +11,11 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/analytics"
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/social"
 )
 
@@ -31,7 +31,7 @@ func TestDiscovery(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	db, err := pgxpool.New(ctx, url)
+	db, err := storedb.Connect(ctx, url)
 	check(err)
 	defer db.Close()
 	svc := auth.NewService(db, nil, "test")
@@ -75,7 +75,7 @@ func TestDiscovery(t *testing.T) {
 		}
 	}
 	var artist int64
-	check(db.QueryRow(ctx, "INSERT INTO artists(name) VALUES('Sample') RETURNING id").Scan(&artist))
+	check(db.InsertID(ctx, "INSERT INTO artists(name) VALUES('Sample')").Scan(&artist))
 	path := fmt.Sprintf("/artists/%d/follow", artist)
 	request("", "POST", path, 401)
 	request(a, "POST", "/artists/9223372036854775807/follow", 404)
@@ -91,14 +91,14 @@ func TestDiscovery(t *testing.T) {
 
 	song := func() int64 {
 		var id int64
-		check(db.QueryRow(ctx, `INSERT INTO tracks(title,duration_sec,status,original_key,hls_manifest_key,visibility,published_at)
- VALUES('Song',60,'ready',$1,'manifest','public',clock_timestamp()) RETURNING id`, rand.Text()).Scan(&id))
+		check(db.InsertID(ctx, `INSERT INTO tracks(title,duration_sec,status,original_key,hls_manifest_key,visibility,published_at)
+ VALUES('Song',60,'ready',$1,'manifest','public',now(6))`, rand.Text()).Scan(&id))
 		return id
 	}
 	x, y, z := song(), song(), song()
 	_, err = db.Exec(ctx, `INSERT INTO plays(user_id,track_id,seconds_listened,played_at)
- VALUES($1,$2,30,now()-interval '30 minutes'),($1,$3,32,now()-interval '20 minutes'),
- ($1,$2,34,now()-interval '10 minutes'),($1,$4,45,now())`, uid, x, y, z)
+ VALUES($1,$2,30,now(6)-INTERVAL 30 minute),($1,$3,32,now(6)-INTERVAL 20 minute),
+ ($1,$2,34,now(6)-INTERVAL 10 minute),($1,$4,45,now(6))`, uid, x, y, z)
 	check(err)
 	_, err = db.Exec(ctx, "UPDATE tracks SET visibility='private' WHERE id=$1", z)
 	check(err)
@@ -112,7 +112,7 @@ func TestDiscovery(t *testing.T) {
 	request("", "GET", "/me/history", 401)
 	request(a, "GET", "/tracks/new-releases?limit=101", 400)
 	request(a, "GET", "/me/history?offset=-1", 400)
-	_, err = db.Exec(ctx, "UPDATE tracks SET removed_at=now() WHERE id=$1", x)
+	_, err = db.Exec(ctx, "UPDATE tracks SET removed_at=now(6) WHERE id=$1", x)
 	check(err)
 	expect(a, "/me/history", y)
 	expect(a, "/me/recently-played", y)

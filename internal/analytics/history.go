@@ -5,10 +5,9 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/jackc/pgx/v5"
-
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/trackinfo"
 )
 
@@ -25,7 +24,7 @@ func (h Handler) history(recent bool) http.HandlerFunc {
 		rows, err := h.DB.Query(r.Context(), query, auth.UserFrom(r.Context()).ID, limit, offset)
 		var items []json.RawMessage
 		if err == nil {
-			items, err = pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+			items, err = storedb.CollectRows(rows, storedb.RowTo[json.RawMessage])
 		}
 		if err != nil {
 			slog.Error("listening history", "err", err)

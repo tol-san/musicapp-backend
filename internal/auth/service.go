@@ -14,11 +14,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/mailer"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 var (
@@ -38,13 +36,13 @@ type User struct {
 }
 
 type Service struct {
-	db     *pgxpool.Pool
+	db     *storedb.Pool
 	mail   mailer.Mailer
 	secret []byte
 	cache  *cache.Store
 }
 
-func NewService(db *pgxpool.Pool, m mailer.Mailer, secret string) *Service {
+func NewService(db *storedb.Pool, m mailer.Mailer, secret string) *Service {
 	return &Service{db: db, mail: m, secret: []byte(secret)}
 }
 
@@ -92,7 +90,7 @@ func (s *Service) StartEmail(ctx context.Context, email string, purpose emailPur
 	var recent int
 	err := s.db.QueryRow(ctx,
 		`SELECT count(*) FROM login_tokens
-		 WHERE email=$1 AND created_at > now() - interval '1 hour'`, email).Scan(&recent)
+		 WHERE email=$1 AND created_at > now(6) - INTERVAL 1 hour`, email).Scan(&recent)
 	if err != nil {
 		return err
 	}
@@ -113,7 +111,7 @@ func (s *Service) StartEmail(ctx context.Context, email string, purpose emailPur
 
 	// Serialize reset requests with verification so a resend invalidates any prior grant.
 	if purpose == passwordReset {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", email); err != nil {
+		if _, err := tx.Exec(ctx, "INSERT INTO transaction_locks VALUES (UNHEX(SHA2(CONCAT('auth:', $1),256))) ON DUPLICATE KEY UPDATE lock_key=lock_key", email); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, "UPDATE login_tokens SET reset_grant=NULL WHERE email=$1 AND reset_grant IS NOT NULL", email); err != nil {
@@ -122,13 +120,13 @@ func (s *Service) StartEmail(ctx context.Context, email string, purpose emailPur
 	}
 	// only the newest code is valid
 	if _, err := tx.Exec(ctx,
-		`UPDATE login_tokens SET consumed_at=now()
+		`UPDATE login_tokens SET consumed_at=now(6)
 		 WHERE email=$1 AND consumed_at IS NULL`, email); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO login_tokens (email, token_hash, expires_at, signup, password_reset)
-		 VALUES ($1, $2, now() + interval '10 minutes', $3, $4)`,
+		 VALUES ($1, $2, now(6) + INTERVAL 10 minute, $3, $4)`,
 		email, s.codeHash(email, code), signup, purpose == passwordReset); err != nil {
 		return err
 	}
@@ -159,7 +157,7 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, purpo
 	defer tx.Rollback(ctx)
 
 	if purpose == passwordReset {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", email); err != nil {
+		if _, err := tx.Exec(ctx, "INSERT INTO transaction_locks VALUES (UNHEX(SHA2(CONCAT('auth:', $1),256))) ON DUPLICATE KEY UPDATE lock_key=lock_key", email); err != nil {
 			return "", User{}, err
 		}
 	}
@@ -168,9 +166,9 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, purpo
 	var attempts int
 	err = tx.QueryRow(ctx,
 		`SELECT id, token_hash, attempts FROM login_tokens
-		 WHERE email=$1 AND signup=$2 AND password_reset=$3 AND consumed_at IS NULL AND expires_at > now()
+		 WHERE email=$1 AND signup=$2 AND password_reset=$3 AND consumed_at IS NULL AND expires_at > now(6)
 		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, signup, purpose == passwordReset).Scan(&id, &stored, &attempts)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, storedb.ErrNoRows) {
 		return "", User{}, ErrInvalidCode
 	}
 	if err != nil {
@@ -193,14 +191,14 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, purpo
 	}
 
 	if _, err := tx.Exec(ctx,
-		`UPDATE login_tokens SET consumed_at=now() WHERE id=$1`, id); err != nil {
+		`UPDATE login_tokens SET consumed_at=now(6) WHERE id=$1`, id); err != nil {
 		return "", User{}, err
 	}
 
 	// Signup grants only authorize account creation, never access to an existing account.
 	if signup {
 		grant := rand.Text()
-		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET signup_grant=$1, expires_at=now()+interval '15 minutes' WHERE id=$2`, tokenHash(grant), id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET signup_grant=$1, expires_at=now(6)+INTERVAL 15 minute WHERE id=$2`, tokenHash(grant), id); err != nil {
 			return "", User{}, err
 		}
 		return grant, User{}, tx.Commit(ctx)
@@ -211,7 +209,7 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, ua string, purpo
 			return s.changePassword(ctx, tx, email, password, ua)
 		}
 		grant := rand.Text()
-		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET reset_grant=$1, expires_at=now()+interval '10 minutes' WHERE id=$2`, tokenHash(grant), id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE login_tokens SET reset_grant=$1, expires_at=now(6)+INTERVAL 10 minute WHERE id=$2`, tokenHash(grant), id); err != nil {
 			return "", User{}, err
 		}
 		return grant, User{}, tx.Commit(ctx)
@@ -249,7 +247,7 @@ func (s *Service) LoginWithProvider(ctx context.Context, provider, providerID, e
 }
 
 // loginTx is the signInOrRegister function from the design.
-func (s *Service) loginTx(ctx context.Context, tx pgx.Tx, provider, providerID, email string,
+func (s *Service) loginTx(ctx context.Context, tx storedb.Tx, provider, providerID, email string,
 	emailVerified bool, name, ua string) (string, User, error) {
 
 	var userID int64
@@ -261,23 +259,22 @@ func (s *Service) loginTx(ctx context.Context, tx pgx.Tx, provider, providerID, 
 	case err == nil:
 		// known identity: just log in
 
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, storedb.ErrNoRows):
 		if !emailVerified || email == "" {
 			return "", User{}, ErrUnverified
 		}
 		// find-or-create the user by email, then link this identity
-		err = tx.QueryRow(ctx,
+		err = tx.InsertID(ctx,
 			`INSERT INTO users (email, display_name, email_verified_at)
-			 VALUES ($1, NULLIF($2,''), now())
-			 ON CONFLICT (email) DO UPDATE
-			   SET email_verified_at = COALESCE(users.email_verified_at, now())
-			 RETURNING id`, email, name).Scan(&userID)
+			 VALUES ($1, NULLIF($2,''), now(6))
+			 ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id), email_verified_at = COALESCE(users.email_verified_at, now(6))
+			`, email, name).Scan(&userID)
 		if err != nil {
 			return "", User{}, err
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO auth_identities (user_id, provider, provider_user_id)
-			 VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+			 VALUES ($1,$2,$3) ON DUPLICATE KEY UPDATE id=id`,
 			userID, provider, providerID); err != nil {
 			return "", User{}, err
 		}
@@ -287,9 +284,9 @@ func (s *Service) loginTx(ctx context.Context, tx pgx.Tx, provider, providerID, 
 	}
 
 	var u User
-	err = tx.QueryRow(ctx,
-		`UPDATE users SET last_login_at=now() WHERE id=$1
-		 RETURNING id, email, display_name`, userID).Scan(&u.ID, &u.Email, &u.DisplayName)
+	err = tx.WriteRow(ctx,
+		`UPDATE users SET last_login_at=now(6) WHERE id=$1
+		`, `SELECT id, email, display_name FROM users WHERE id=$1`, userID).Scan(&u.ID, &u.Email, &u.DisplayName)
 	if err != nil {
 		return "", User{}, err
 	}
@@ -300,7 +297,7 @@ func (s *Service) loginTx(ctx context.Context, tx pgx.Tx, provider, providerID, 
 
 // ---------- sessions ----------
 
-func newSession(ctx context.Context, tx pgx.Tx, userID int64, ua string) (string, error) {
+func newSession(ctx context.Context, tx storedb.Tx, userID int64, ua string) (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
@@ -308,7 +305,7 @@ func newSession(ctx context.Context, tx pgx.Tx, userID int64, ua string) (string
 	raw := base64.RawURLEncoding.EncodeToString(b)
 	_, err := tx.Exec(ctx,
 		`INSERT INTO sessions (user_id, token_hash, user_agent, expires_at)
-		 VALUES ($1,$2,$3, now() + interval '60 days')`,
+		 VALUES ($1,$2,$3, now(6) + INTERVAL 60 day)`,
 		userID, tokenHash(raw), ua)
 	return raw, err
 }

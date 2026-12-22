@@ -6,9 +6,10 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
+
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 func (h *Handler) passwordLogin(w http.ResponseWriter, r *http.Request) {
@@ -42,12 +43,12 @@ func (s *Service) loginPassword(ctx context.Context, email, password, ua string)
 	var hash string
 	var attempts int
 	var user User
-	err := s.db.QueryRow(ctx, `UPDATE users SET
- login_attempts=CASE WHEN login_window > now()-interval '15 minutes' THEN least(login_attempts+1,11) ELSE 1 END,
- login_window=CASE WHEN login_window > now()-interval '15 minutes' THEN login_window ELSE now() END
+	err := s.db.WriteRow(ctx, `UPDATE users SET
+ login_attempts=CASE WHEN login_window > now(6)-INTERVAL 15 minute THEN least(login_attempts+1,11) ELSE 1 END,
+ login_window=CASE WHEN login_window > now(6)-INTERVAL 15 minute THEN login_window ELSE now(6) END
  WHERE email=$1 AND password_hash IS NOT NULL
- RETURNING id,email,display_name,password_hash,login_attempts`, email).Scan(&user.ID, &user.Email, &user.DisplayName, &hash, &attempts)
-	if errors.Is(err, pgx.ErrNoRows) {
+`, `SELECT id,email,display_name,password_hash,login_attempts FROM users WHERE email=$1`, email).Scan(&user.ID, &user.Email, &user.DisplayName, &hash, &attempts)
+	if errors.Is(err, storedb.ErrNoRows) {
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return "", User{}, ErrUnauthorized
 	}
@@ -66,7 +67,7 @@ func (s *Service) loginPassword(ctx context.Context, email, password, ua string)
 	}
 	defer tx.Rollback(ctx)
 	// A concurrent reset may have replaced the hash since the comparison.
-	result, err := tx.Exec(ctx, "UPDATE users SET last_login_at=now(),login_attempts=0 WHERE id=$1 AND password_hash=$2", user.ID, hash)
+	result, err := tx.Exec(ctx, "UPDATE users SET last_login_at=now(6),login_attempts=0 WHERE id=$1 AND password_hash=$2", user.ID, hash)
 	if err != nil {
 		return "", User{}, err
 	}
@@ -76,7 +77,7 @@ func (s *Service) loginPassword(ctx context.Context, email, password, ua string)
 	return createLoginSession(ctx, tx, user, ua)
 }
 
-func createLoginSession(ctx context.Context, tx pgx.Tx, user User, ua string) (string, User, error) {
+func createLoginSession(ctx context.Context, tx storedb.Tx, user User, ua string) (string, User, error) {
 	token, err := newSession(ctx, tx, user.ID, ua)
 	if err != nil {
 		return "", User{}, err
@@ -122,10 +123,11 @@ func (s *Service) redeemResetGrant(ctx context.Context, grant, password, ua stri
 	}
 	defer tx.Rollback(ctx)
 	var email string
-	err = tx.QueryRow(ctx, `UPDATE login_tokens SET reset_grant=NULL
- WHERE reset_grant=$1 AND password_reset AND consumed_at IS NOT NULL AND expires_at>now()
- RETURNING email`, tokenHash(grant)).Scan(&email)
-	if errors.Is(err, pgx.ErrNoRows) {
+	err = tx.QueryRow(ctx, `SELECT email FROM login_tokens WHERE reset_grant=$1 AND password_reset AND consumed_at IS NOT NULL AND expires_at>now(6) FOR UPDATE`, tokenHash(grant)).Scan(&email)
+	if err == nil {
+		_, err = tx.Exec(ctx, "UPDATE login_tokens SET reset_grant=NULL WHERE reset_grant=$1", tokenHash(grant))
+	}
+	if errors.Is(err, storedb.ErrNoRows) {
 		return "", User{}, errResetGrant
 	}
 	if err != nil {
@@ -134,23 +136,26 @@ func (s *Service) redeemResetGrant(ctx context.Context, grant, password, ua stri
 	return s.changePassword(ctx, tx, email, password, ua)
 }
 
-func (s *Service) changePassword(ctx context.Context, tx pgx.Tx, email, password, ua string) (string, User, error) {
+func (s *Service) changePassword(ctx context.Context, tx storedb.Tx, email, password, ua string) (string, User, error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return "", User{}, err
 	}
 	var user User
-	err = tx.QueryRow(ctx, `UPDATE users SET password_hash=$2, login_attempts=0, last_login_at=now()
- WHERE email=$1 AND password_hash IS NOT NULL RETURNING id,email,display_name`, email, string(hash)).Scan(&user.ID, &user.Email, &user.DisplayName)
+	err = tx.WriteRow(ctx, `UPDATE users SET password_hash=$2, login_attempts=0, last_login_at=now(6)
+ WHERE email=$1 AND password_hash IS NOT NULL`, `SELECT id,email,display_name FROM users WHERE email=$1`, email, string(hash)).Scan(&user.ID, &user.Email, &user.DisplayName)
 	if err != nil {
 		return "", User{}, err
 	}
-	rows, err := tx.Query(ctx, "UPDATE sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>now() RETURNING token_hash", user.ID)
+	rows, err := tx.Query(ctx, "SELECT token_hash FROM sessions WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>now(6) FOR UPDATE", user.ID)
 	if err != nil {
 		return "", User{}, err
 	}
-	hashes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	hashes, err := storedb.CollectRows(rows, storedb.RowTo[string])
 	if err != nil {
+		return "", User{}, err
+	}
+	if _, err = tx.Exec(ctx, "UPDATE sessions SET revoked_at=now(6) WHERE user_id=$1 AND revoked_at IS NULL", user.ID); err != nil {
 		return "", User{}, err
 	}
 	if err = s.revokeCached(ctx, hashes); err != nil {

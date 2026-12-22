@@ -10,18 +10,18 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
 	"musicapp/internal/platform/cache"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/search"
 )
 
 func TestListenerCatalog(t *testing.T) {
 	url := os.Getenv("CATALOG_TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("requires a disposable PostgreSQL database migrated through 14")
+		t.Skip("requires a disposable MySQL database migrated through 14")
 	}
 	check := func(err error) {
 		t.Helper()
@@ -30,7 +30,7 @@ func TestListenerCatalog(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	db, err := pgxpool.New(ctx, url)
+	db, err := storedb.Connect(ctx, url)
 	check(err)
 	defer db.Close()
 	svc := auth.NewService(db, nil, "test")
@@ -71,14 +71,14 @@ func TestListenerCatalog(t *testing.T) {
 	insert := func(q string, args ...any) int64 {
 		t.Helper()
 		var id int64
-		check(db.QueryRow(ctx, q+" RETURNING id", args...).Scan(&id))
+		check(db.InsertID(ctx, q, args...).Scan(&id))
 		return id
 	}
 	artist := insert("INSERT INTO artists(name) VALUES('Example')")
 	album := insert("INSERT INTO albums(artist_id,title,cover_url,release_date) VALUES($1,'Debut','cover.jpg','2026-01-02')", artist)
 	song := func(name, visibility string, no int) int64 {
 		id := insert(`INSERT INTO tracks(title,visibility,track_number,album_id,original_key,hls_manifest_key,
- status,duration_sec,published_at,language_code,is_explicit) VALUES($1,$2,$3,$4,$5,'manifest','ready',60,now(),'km',false)`, name, visibility, no, album, rand.Text())
+ status,duration_sec,published_at,language_code,is_explicit) VALUES($1,$2,$3,$4,$5,'manifest','ready',60,now(6),'km',false)`, name, visibility, no, album, rand.Text())
 		exec("INSERT INTO track_artists(track_id,artist_id) VALUES($1,$2)", id, artist)
 		return id
 	}

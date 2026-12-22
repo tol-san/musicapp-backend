@@ -19,15 +19,14 @@ import (
 	"musicapp/internal/analytics"
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
+	"musicapp/internal/media"
 	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/config"
-	"musicapp/internal/platform/db"
 	"musicapp/internal/platform/mailer"
+	db "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/platform/queue"
-	"musicapp/internal/playlists"
-
-	"musicapp/internal/media"
 	"musicapp/internal/platform/storage"
+	"musicapp/internal/playlists"
 	"musicapp/internal/search"
 	"musicapp/internal/social"
 )
@@ -36,7 +35,7 @@ func main() {
 	cfg := config.Load()
 	ctx := context.Background()
 
-	// Connect to PostgreSQL
+	// Connect to MySQL
 	pool, err := db.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
 		log.Fatal(err)
@@ -108,11 +107,11 @@ func main() {
 	if err := store.EnsureBucket(ctx, cfg.MediaBucket); err != nil {
 		log.Fatal("ensure media bucket: ", err)
 	}
-	riverClient, err := queue.NewInsertOnly(ctx, pool)
+	jobClient, err := queue.NewInsertOnly(ctx, pool)
 	if err != nil {
 		log.Fatal("initialize queue: ", err)
 	}
-	mediaSvc := media.NewService(store, cfg.OriginalsBucket, pool, riverClient)
+	mediaSvc := media.NewService(store, cfg.OriginalsBucket, pool, jobClient)
 
 	// Initialize HTTP router
 	r := chi.NewRouter()
@@ -153,6 +152,9 @@ func main() {
 		r.Use(authH.RequireAuth, auth.RequireAdmin(cfg.AdminEmails))
 		cat.AdminRoutes(r)
 	})
+
+	// Each replica can safely resume overdue releases after a restart.
+	go cat.RunReleases(ctx)
 
 	// Start API server
 	slog.Info("api listening", "addr", cfg.Addr)

@@ -14,10 +14,11 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+
 	"musicapp/internal/analytics"
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/platform/storage"
 )
 
@@ -33,7 +34,7 @@ func TestCreator(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	db, err := pgxpool.New(ctx, url)
+	db, err := storedb.Connect(ctx, url)
 	check(err)
 	defer db.Close()
 	store, err := storage.New(ctx, storage.Config{Endpoint: endpoint, AccessKey: "localtest", SecretKey: "localtestonly", Region: "us-east-1"})
@@ -104,13 +105,15 @@ func TestCreator(t *testing.T) {
 		}
 	}
 	var tid int64
-	check(db.QueryRow(ctx, "INSERT INTO tracks(owner_id,title,original_key) VALUES($1,'Demo',$2) RETURNING id", uid, rand.Text()).Scan(&tid))
+	check(db.InsertID(ctx, "INSERT INTO tracks(owner_id,title,original_key) VALUES($1,'Demo',$2)", uid, rand.Text()).Scan(&tid))
 	track := fmt.Sprintf("/tracks/%d", tid)
+	call(b, "PUT", track+"/cover", buf.String(), 404)
+	call(a, "PUT", track+"/cover", buf.String(), 200)
 	call(b, "PATCH", track, `{"title":"bad"}`, 404)
 	call(a, "PATCH", track, `{"album_id":`+other+`}`, 404)
 	call(a, "PATCH", track, `{"status":"ready"}`, 400)
 	call(a, "PATCH", track, `{"title":"Song","album_id":`+aid+`,"track_number":2}`, 200)
-	_, err = db.Exec(ctx, `INSERT INTO plays(user_id,track_id,seconds_listened,played_at) VALUES($1,$2,40,now()),($1,$2,30,now()-interval '2 hours'),($1,$2,50,now()-interval '40 days')`, listener, tid)
+	_, err = db.Exec(ctx, `INSERT INTO plays(user_id,track_id,seconds_listened,played_at) VALUES($1,$2,40,now(6)),($1,$2,30,now(6)-INTERVAL 2 hour),($1,$2,50,now(6)-INTERVAL 40 day)`, listener, tid)
 	check(err)
 	_, err = db.Exec(ctx, "INSERT INTO liked_tracks(user_id,track_id) VALUES($1,$2)", listener, tid)
 	check(err)

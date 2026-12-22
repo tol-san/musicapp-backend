@@ -6,9 +6,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"musicapp/internal/platform/cache"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 func (s *Service) WithCache(c *cache.Store) *Service { s.cache = c; return s }
@@ -41,8 +40,8 @@ func (s *Service) UserByToken(ctx context.Context, raw string) (User, error) {
 	u := &entry.User
 	err := s.db.QueryRow(ctx, `SELECT u.id,u.email,u.display_name,s.expires_at
  FROM sessions s JOIN users u ON u.id=s.user_id
- WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now()`, hash).Scan(&u.ID, &u.Email, &u.DisplayName, &entry.Expires)
-	if errors.Is(err, pgx.ErrNoRows) {
+ WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now(6)`, hash).Scan(&u.ID, &u.Email, &u.DisplayName, &entry.Expires)
+	if errors.Is(err, storedb.ErrNoRows) {
 		return User{}, ErrUnauthorized
 	}
 	if err != nil {
@@ -79,7 +78,7 @@ func (s *Service) Logout(ctx context.Context, raw string) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, "UPDATE sessions SET revoked_at=now() WHERE token_hash=$1", hash); err != nil {
+	if _, err = tx.Exec(ctx, "UPDATE sessions SET revoked_at=now(6) WHERE token_hash=$1", hash); err != nil {
 		return err
 	}
 	if err = s.revokeCached(ctx, []string{hash}); err != nil {

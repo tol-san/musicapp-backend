@@ -16,12 +16,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"musicapp/internal/catalog"
 	"musicapp/internal/media"
 	"musicapp/internal/platform/config"
+	storedb "musicapp/internal/platform/mysqlstore"
+	"musicapp/internal/platform/queue"
 	"musicapp/internal/platform/storage"
 )
 
@@ -37,7 +36,7 @@ func main() {
 
 func run(ctx context.Context, username string, input io.Reader, public bool) error {
 	cfg := config.Load()
-	db, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	db, err := storedb.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
@@ -51,7 +50,7 @@ func run(ctx context.Context, username string, input io.Reader, public bool) err
 	if err != nil {
 		return err
 	}
-	q, err := river.NewClient(riverpgxv5.New(db), &river.Config{})
+	q, err := queue.NewInsertOnly(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -78,14 +77,20 @@ func run(ctx context.Context, username string, input io.Reader, public bool) err
 		id := fmt.Sprintf("import-%d-%x", uid, sha256.Sum256(data))
 		key := fmt.Sprintf("originals/%d/%s.mp3", uid, rand.Text())
 		var registered bool
-		err = db.QueryRow(ctx, `INSERT INTO uploads(id,user_id,object_key,content_type,size_bytes,expires_at)
- VALUES($1,$2,$3,'audio/mpeg',$4,now()+interval '15 minutes')
- ON CONFLICT(id) DO UPDATE SET
- object_key=CASE WHEN uploads.track_id IS NULL AND uploads.cleaned_at IS NOT NULL THEN excluded.object_key ELSE uploads.object_key END,
- cleaned_at=CASE WHEN uploads.track_id IS NULL THEN NULL ELSE uploads.cleaned_at END,
- expires_at=CASE WHEN uploads.track_id IS NULL THEN excluded.expires_at ELSE uploads.expires_at END
- WHERE uploads.user_id=excluded.user_id
- RETURNING object_key,track_id IS NOT NULL`, id, uid, key, h.Size).Scan(&key, &registered)
+		err = storedb.BeginFunc(ctx, db, func(tx storedb.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO uploads(id,user_id,object_key,content_type,size_bytes,expires_at)
+ VALUES($1,$2,$3,'audio/mpeg',$4,now(6)+INTERVAL 15 MINUTE)
+ ON DUPLICATE KEY UPDATE id=id`, id, uid, key, h.Size)
+			if err != nil {
+				return err
+			}
+			return tx.WriteRow(ctx, `UPDATE uploads SET cancelled_at=NULL,
+ object_key=IF(track_id IS NULL AND cleaned_at IS NOT NULL,$3,object_key),
+ cleaned_at=IF(track_id IS NULL,NULL,cleaned_at),
+ expires_at=IF(track_id IS NULL,now(6)+INTERVAL 15 MINUTE,expires_at)
+ WHERE id=$1 AND user_id=$2 AND (cancelled_at IS NULL OR cleaned_at IS NOT NULL)`,
+				"SELECT object_key,track_id IS NOT NULL FROM uploads WHERE id=$1", id, uid, key).Scan(&key, &registered)
+		})
 		if err != nil {
 			return err
 		}
@@ -113,7 +118,7 @@ func run(ctx context.Context, username string, input io.Reader, public bool) err
 
 // Publish only tracks from this invocation. The worker may still be transcoding
 // them when the last file arrives. Re-running after interruption is safe.
-func publishBatch(ctx context.Context, db *pgxpool.Pool, uid int64, ids []int64) error {
+func publishBatch(ctx context.Context, db *storedb.Pool, uid int64, ids []int64) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Hour)
 	defer cancel()
 	ticker := time.NewTicker(5 * time.Second)
@@ -121,8 +126,8 @@ func publishBatch(ctx context.Context, db *pgxpool.Pool, uid int64, ids []int64)
 	var failed []int64
 	published := 0
 	for len(ids) > 0 {
-		_, err := db.Exec(ctx, `UPDATE tracks SET visibility='public',published_at=coalesce(published_at,now())
-  WHERE owner_id=$1 AND id=ANY($2::bigint[]) AND removed_at IS NULL
+		_, err := db.Exec(ctx, `UPDATE tracks SET visibility='public',published_at=coalesce(published_at,now(6))
+  WHERE owner_id=$1 AND id IN (SELECT j.id FROM JSON_TABLE($2,'$[*]' COLUMNS(id BIGINT PATH '$')) j) AND removed_at IS NULL
   AND rights_confirmed_at IS NOT NULL AND status='ready'
   AND (visibility<>'public' OR published_at IS NULL)`, uid, ids)
 		if err != nil {
@@ -130,15 +135,33 @@ func publishBatch(ctx context.Context, db *pgxpool.Pool, uid int64, ids []int64)
 		}
 		var pending, blocked []int64
 		var ready int
-		err = db.QueryRow(ctx, `WITH batch AS (
+		rows, err := db.Query(ctx, `WITH batch AS (
   SELECT DISTINCT input.id, CASE
    WHEN t.id IS NULL OR t.removed_at IS NOT NULL OR t.rights_confirmed_at IS NULL OR t.status='failed' THEN 'blocked'
    WHEN t.status='ready' AND t.visibility='public' AND t.published_at IS NOT NULL THEN 'published'
    ELSE 'waiting' END AS state
-  FROM unnest($2::bigint[]) input(id) LEFT JOIN tracks t ON t.id=input.id AND t.owner_id=$1
-  ) SELECT count(*) FILTER(WHERE state='published'),
-   array_agg(id) FILTER(WHERE state='waiting'),array_agg(id) FILTER(WHERE state='blocked') FROM batch`, uid, ids).Scan(&ready, &pending, &blocked)
+  FROM JSON_TABLE($2,'$[*]' COLUMNS(id BIGINT PATH '$')) input LEFT JOIN tracks t ON t.id=input.id AND t.owner_id=$1
+ ) SELECT id,state FROM batch`, uid, ids)
 		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var state string
+			if err = rows.Scan(&id, &state); err != nil {
+				rows.Close()
+				return err
+			}
+			switch state {
+			case "published":
+				ready++
+			case "waiting":
+				pending = append(pending, id)
+			default:
+				blocked = append(blocked, id)
+			}
+		}
+		if err = rows.Err(); err != nil {
 			return err
 		}
 		failed = append(failed, blocked...)

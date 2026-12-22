@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 folder="${MP3_DIR:-$HOME/Music/Khmer Hip Hop Mix/MP3}"
-vm="${VM:-musicapp}"
+vm="${VM:-musicapp-aws}"
 # Check the deployed database before building or transferring any audio.
 creator_query() {
-  ssh -T "$vm" 'docker exec -i musicapp-postgres sh -c '\''exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'\''' <<< "BEGIN READ ONLY; $1; COMMIT;"
+  ssh -T "$vm" 'docker exec -i musicapp-mysql sh -c '\''MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -u "$MYSQL_USER" "$MYSQL_DATABASE"'\''' <<< "START TRANSACTION READ ONLY; $1; COMMIT;"
 }
 if [[ ${1:-} == --list-creators ]]; then
-  creator_query "SELECT '@' || username FROM artists WHERE owner_id IS NOT NULL AND username IS NOT NULL ORDER BY username"
+  creator_query "SELECT CONCAT('@',username) FROM artists WHERE owner_id IS NOT NULL AND username IS NOT NULL ORDER BY username"
   exit
 fi
 if [[ ${1:-} != --confirm-rights ]]; then

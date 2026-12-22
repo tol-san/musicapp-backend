@@ -8,7 +8,7 @@ make run-worker
 make run-media
 ```
 
-The development media server is a separate process bound to loopback. For this workspace the local database and S3-compatible store use the Docker containers `musicapp-dev-db` and `musicapp-dev-storage`. Restart them with `docker start musicapp-dev-db musicapp-dev-storage` if stopped. On a new database run `make migrate` and `make migrate-river` first. FFmpeg and ffprobe must be on the worker's PATH. The existing authentication configuration still needs a working email provider or Google login.
+The development media server is a separate process bound to loopback. Use a MySQL 8.4 database and the MySQL driver DSN from `.env.example`. For native Go processes set the host to your local MySQL address. Compose uses `mysql:3306`. Use `make migrate` with a schema administrator for initial trigger creation. FFmpeg and ffprobe must be on the worker's PATH. The existing authentication configuration still needs a working email provider or Google login.
 
 ## Client flow
 
@@ -32,7 +32,15 @@ The old admin payload with a storage key and artist ID is replaced by upload_id.
 
 Private tracks support owner previews once ready. An unavailable private track returns 404 to other accounts. Processing tracks return 409 to their owner on playback or publishing. Removing or unpublishing stops new listener URLs immediately. Any previously issued URL is a bearer credential valid for up to 30 minutes. Keep it out of logs and refresh it through the API on expiry.
 
-Limits per creator are two pending tickets, ten tickets per rolling 24 hours and 1 GiB of original files including reservations. Each ticket expires in 15 minutes. Files must be at most 200 MiB and 15 minutes long. MP3, WAV, FLAC, M4A, AAC and Ogg are supported. The worker checks for audio before generating 64, 128 and 256 kbps AAC HLS. Delete failed tracks to release space. Cleanup runs every 15 minutes after a one-hour grace period past both ticket expiry and removal. Existing records from before migration 7 retain their public catalog behavior and have no assigned creator.
+Limits per creator are two pending tickets, ten tickets per rolling 24 hours and 1 GiB of original files including reservations. Each ticket expires in 15 minutes. Files must be at most 200 MiB and 15 minutes long. MP3, WAV, FLAC, M4A, AAC and Ogg are supported. The worker checks for audio before generating 64, 128 and 256 kbps AAC HLS. Existing records from before migration 7 retain their public catalog behavior and have no assigned creator.
+
+### Upload recovery
+
+- Use `DELETE /uploads/{upload_id}` to cancel your unregistered ticket (204). Repeating cancellation is safe. A registered or unknown ticket returns 404. If the registration response was lost, check `GET /me/tracks` or repeat registration with the same ticket. Cancellation frees a pending slot immediately and still counts toward the daily limit.
+- Processing automatically retries transient errors up to five total attempts for new jobs. Invalid media fails immediately. MySQL job leases expire after 20 minutes so another worker can retry stalled jobs. The cleanup worker also checks for missing jobs after 20 minutes of inactivity and requeues once per processing cycle.
+- Use `POST /tracks/{id}/retry` on your failed track (202) to process the same original again. Active jobs cannot be duplicated (409). To replace invalid audio, delete the failed track using `DELETE /tracks/{id}?only_failed=true` and upload a corrected file.
+- Every 15 minutes the worker removes terminal failures at least 24 hours old. Existing failures receive a fresh 24-hour window on migration. Cancelled or abandoned tickets wait at least one hour after signed URL expiry. Manually removed tracks normally wait one hour after both removal and expiry.
+- Quota is released only after the original and all generated HLS files are deleted. Storage errors are retried on later sweeps. After 30 days the worker prunes cleaned upload records and removed, never-ready tracks without plays or reports. It preserves previously playable catalog history.
 
 ## Deployment
 
@@ -44,7 +52,7 @@ Limits per creator are two pending tickets, ten tickets per rolling 24 hours and
 
 ## Verification
 
-`go test ./...`, `go vet ./...` and `node --test edge/worker.test.mjs` run local checks. The full upload test additionally requires a **disposable** migrated PostgreSQL database, Node 24, FFmpeg and a disposable S3-compatible endpoint with credentials localtest/localtestonly. It runs River jobs and cleanup on the supplied test database.
+`go test ./...`, `go vet ./...` and `node --test edge/worker.test.mjs` run local checks. The full upload test additionally requires a **disposable** migrated MySQL database, Node 24, FFmpeg and a disposable S3-compatible endpoint with credentials localtest/localtestonly. It runs MySQL transcode jobs and cleanup on the supplied test database.
 
 ```sh
 MEDIA_TEST_DATABASE_URL="$TEST_DATABASE_URL" MEDIA_TEST_ENDPOINT=http://127.0.0.1:59089 go test -count=1 -v ./internal/media
@@ -54,7 +62,7 @@ The test uploads synthetic audio, checks cross-account access and duplicate requ
 
 ## Redis and listener activity
 
-Start local Redis with `docker start musicapp-dev-redis` if stopped. The API checks Redis at startup and defaults to `redis://127.0.0.1:6379/0`. For a fresh development setup use the following command and run `make migrate` through migration 14.
+Start local Redis with `docker start musicapp-dev-redis` if stopped. The API checks Redis at startup and defaults to `redis://127.0.0.1:6379/0`. For a fresh development setup use the following command and run `make migrate` through migration 16.
 
 ```sh
 docker run -d --name musicapp-dev-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --save '' --appendonly no --maxmemory 128mb --maxmemory-policy noeviction
@@ -72,7 +80,7 @@ All five routes below require a session.
 | GET /tracks/trending | Up to 50 published tracks ordered by plays in the last 24 hours. Use ?country=KH for Cambodia. |
 | GET /artists/{id} | Artist profile with up to 50 most recently published tracks |
 
-Redis suppresses repeat plays for five minutes per listener and track. A PostgreSQL transaction serializes cache misses for that pair so a Redis restart cannot double-count them. The listening duration is reported by the client. It is not independent proof of playback.
+Redis suppresses repeat plays for five minutes per listener and track. A MySQL transaction serializes cache misses for that pair so a Redis restart cannot double-count them. The listening duration is reported by the client. It is not independent proof of playback.
 
 Sessions are cached by token hash for at most 60 seconds and never past their database expiry. Logout and password reset invalidate affected sessions. Chart and artist rankings are cached for 60 seconds. Each read checks visibility and loads current track details and likes for the signed-in listener. Publish, unpublish and removal retire the current catalog cache. Playback authorization always checks the database.
 
@@ -86,9 +94,9 @@ Sessions are cached by token hash for at most 60 seconds and never past their da
 | Upload ticket requests per account | 10 per minute in addition to upload quotas |
 | Report attempts per account | 5 per hour |
 
-Attempts include invalid requests. Fixed windows start on the first request. Rate-limited requests return 429 with Retry-After in seconds. Redis restarts clear counters. While Redis is unavailable after startup, session reads, catalog reads and play counting fall back to PostgreSQL. Rate-limited actions and logout return 503 until Redis recovers. Monitor Redis memory and availability.
+Attempts include invalid requests. Fixed windows start on the first request. Rate-limited requests return 429 with Retry-After in seconds. Redis restarts clear counters. While Redis is unavailable after startup, session reads, catalog reads and play counting fall back to MySQL. Rate-limited actions and logout return 503 until Redis recovers. Monitor Redis memory and availability.
 
-To run the Redis integration tests use an isolated Redis database and migrated disposable PostgreSQL database.
+To run the Redis integration tests use an isolated Redis database and migrated disposable MySQL database.
 
 ```sh
 TEST_REDIS_URL=redis://127.0.0.1:6379/15 ACTIVITY_TEST_DATABASE_URL="$TEST_DATABASE_URL" SIGNUP_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/analytics ./internal/auth
@@ -114,7 +122,7 @@ Apply all migrations before starting the API. All routes require a bearer sessio
 
 Successful deletes, track additions, reorders and likes return 204 with no body. Track summaries include id, title, artists, album_id and duration_sec. Only published songs are available. Unpublishing hides existing entries and likes until republication. Reordering keeps the slots of hidden songs.
 
-Run `LIBRARY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/playlists` with a disposable migrated PostgreSQL database.
+Run `LIBRARY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/playlists` with a disposable migrated MySQL database.
 
 ## Social and discovery
 
@@ -131,29 +139,55 @@ Apply all migrations. These routes require a bearer session. All four list endpo
 
 Follow and unfollow accept no body and are safe to retry. Track lists include only published, ready, nonremoved songs. Listening entries include the track summary, play_id, played_at and seconds_listened. They use the qualified plays stored by POST /plays. New releases include published_at.
 
-Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/social` against a disposable migrated PostgreSQL database.
+Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./internal/social` against a disposable migrated MySQL database.
 
 ## Creator management
 
-These routes require a bearer session and use the current creator's profile. Apply migrations through version 14 for the current track responses. A missing or inaccessible resource returns 404.
+These routes require a bearer session and use the current creator's profile. Apply migrations through version 16 for the current track responses. A missing or inaccessible resource returns 404.
 
 | Method and route | Request and result |
 |---|---|
 | PATCH /me/artist | Send any of `{"name":"Jay","username":"jaymusic","bio":"Singer"}`. Returns the profile. A duplicate username returns 409. |
 | PUT /me/artist/image | Send raw JPEG or PNG bytes. Returns image_url. |
-| PATCH /tracks/{id} | Send any of `{"title":"Night","description":"Live","album_id":3,"track_number":1}`. The album must belong to you. Set album_id to null to detach the track and clear its number. |
+| PATCH /tracks/{id} | Send any of `{"title":"Night","description":"Live","album_id":3,"track_number":1}`. The album must belong to you. Set album_id to null to detach the track and clear its number. Optional `release_date` (YYYY-MM-DD) overrides album metadata. Null restores inheritance. |
 | PATCH /albums/{id} | Send title or release_date in YYYY-MM-DD format, or both. A null release_date clears it. |
+| PUT /tracks/{id}/cover | Send raw JPEG or PNG bytes for a track-specific cover that overrides album art. Returns cover_url. |
 | PUT /albums/{id}/cover | Send raw JPEG or PNG bytes. Returns cover_url. |
 | DELETE /albums/{id} | Returns 204. Tracks remain available as singles and retain their publication state, likes and plays. |
-| GET /me/analytics?days=30 | Returns aggregate and per-track plays, unique listeners and listening seconds for the last 1–365 days, default 30. Likes and followers are current totals. Removed tracks are excluded. |
+| GET /me/analytics?days=30 | Returns aggregate and per-track plays, unique listeners and listening seconds for the last 1–365 days, default 30. Likes and followers are current totals. Removed tracks are excluded. `tracks` lists all songs and `top_tracks` lists up to five songs with plays, ranked by plays then ID descending. |
 
 Use the image bytes as the PUT body, without multipart encoding. Artwork is public to anyone with its URL. The API accepts up to 5 MiB, 4096 pixels per side and 8 megapixels, then re-encodes as JPEG and stores it in the processed bucket. The limit is 20 artwork attempts per account per hour. Replacement and album deletion trigger best-effort cleanup of previous managed objects. Edge caches can retain images for up to an hour. Deploy the updated Worker for production artwork delivery. Audio remains on the signed HLS path.
 
-Run the creator integration test with CREATOR_TEST_DATABASE_URL and MEDIA_TEST_ENDPOINT set to disposable services as described in Verification.
+### Audience and growth
+
+`GET /me/analytics/audience?days=30` accepts one integer from 1 to 365. Both reports use rolling 24-hour days and exclude removed tracks. Counts reflect qualified plays from `POST /plays`. The reported seconds are measured when the client submits the play and may understate full listening time.
+
+- `current` covers `[starts_at, ends_at)`. `previous` covers `[previous_starts_at, starts_at)`. Each contains `plays`, `unique_listeners`, `follower_change` and `like_change`. Each listener counts once per period across all songs. `change` gives current minus previous in absolute units.
+- `daily` contains exactly `days` consecutive 24-hour buckets in chronological order, including zeros. Each row has `starts_at`, the four metrics and `engagement_complete`. Use the returned timestamps for chart labels. Daily unique counts cannot be added to obtain period uniques.
+- Follower and like changes are additions minus removals recorded since `engagement_tracked_since` (migration 16). Earlier activity is unknown. Periods and buckets that start before that point include only observed changes. The corresponding comparison fields are null until both periods are complete. Dashboard follower and like totals include existing relationships.
+- `countries` contains current-period `country_code`, `plays` and `unique_listeners`, sorted by listener count. The source is the optional listener-reported `country_code` on `POST /plays`. Unknown markets and countries with fewer than five distinct listeners count globally only. A listener may appear in more than one country. No listener IDs are returned.
+
+### Track ordering and release scheduling
+
+Run `make migrate` through version 16 before starting the upgraded API. Upgrade all API replicas before enabling scheduling. The database stores pending times. The API checks immediately on startup and every 15 seconds, including overdue releases after downtime. No separate cron job is needed. Rolling back migration 16 discards schedules and engagement history.
+
+| Route | Behavior |
+|---|---|
+| GET /me/albums/{id} | Owner view including all active tracks in order, even private and processing tracks. Owner track responses here, in /me/tracks and in /tracks/{id} include nullable `scheduled_at`. |
+| PUT /albums/{id}/order | Send `{"track_ids":[42,19]}` with every nonremoved track exactly once, up to 9999. Assigns consecutive numbers starting at 1 atomically. Duplicate or invalid IDs return 400. A mismatched set returns 409. |
+| PUT /tracks/{id}/schedule | Send `{"scheduled_at":"2030-06-01T18:00:00+07:00"}` with a future RFC3339 time. Replaces a pending schedule. Requires a private, ready track with confirmed rights. |
+| POST /albums/{id}/publish | Send `{"track_ids":[42,19]}` with exactly the current private tracks. Publishes them together and clears their schedules (204). Already public tracks are unchanged. A stale selection or any track without ready audio and confirmed rights returns 409 without publishing anything. |
+| PUT /albums/{id}/schedule | Same body. Schedules all current private tracks together, replacing their individual schedules. Already public singles are unchanged. An empty private selection or any ineligible track returns 409 without changing the batch. Later additions require explicit scheduling. |
+| DELETE /tracks/{id}/schedule | Clear the pending time. An already public song stays public. |
+| DELETE /albums/{id}/schedule | Clear all pending times on the album, including individual schedules. |
+
+Successful order and schedule writes return 204. Refresh the owner view after a write. Manual publish, unpublish, removal, changing a track’s album and deleting the album clear affected schedules. Changing artwork, titles, track numbers or the display-only release date preserves them. Scheduled tracks remain private until the publication transaction commits. `published_at` records publication time.
+
+Run `go test -count=1 -v ./internal/catalog -run 'TestCreator|TestArtistStudio|TestStudioValidation'` with CREATOR_TEST_DATABASE_URL and MEDIA_TEST_ENDPOINT set to disposable services as described in Verification. The release tests invoke the due publisher, so never use a live database.
 
 ## Listener catalog and resume playback
 
-Run `make migrate` through version 14. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
+Run `make migrate` through version 16. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
 
 | Method and path | Response |
 |---|---|
@@ -165,7 +199,9 @@ Run `make migrate` through version 14. All routes require a bearer session. Brow
 | GET /artists/{id}/top-tracks | Main and featured tracks ranked by all-time qualified plays, then most recent publication. Includes plays. |
 | GET /genres | All genres as id and name pairs in alphabetical order. No pagination. |
 | GET /moods | All moods as id and name pairs in alphabetical order. No pagination. |
-| GET /tracks/{id}/lyrics | Stored plain text in lyrics, with track_id and updated_at. A missing lyric or unavailable track returns 404. |
+| GET /tracks/{id}/lyrics | Returns `track_id`, `updated_at`, plain `lyrics` and an ordered `lines` array. Missing lyrics and unpublished tracks return 404. |
+| GET /me/tracks/{id}/lyrics | Owner only. Returns the editable `lyrics` source with timestamps preserved, or an empty string for a track without lyrics. |
+| PUT /me/tracks/{id}/lyrics | Owner only. Save plain text or timed lyrics as `{"lyrics":"[00:02.50] First line\n[00:06.125] Second line"}`. Returns the track ID. Invalid input returns 400. |
 | GET /tracks/{id}/similar | Other published tracks, ranked by shared artists (4 points each), genres (2), moods (1), and related artists (3 times stored similarity). Ties favor newer publications. An unavailable source returns 404. |
 | PUT /me/playback | Saves the current listener's position. Returns 204. |
 | GET /me/playback | Saved track_id, position_ms, shuffle_enabled, repeat_mode, updated_at and nested track. Returns 404 if unsaved or no longer playable. |
@@ -188,7 +224,7 @@ CATALOG_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 -run TestListene
 
 ## Home feed and discovery
 
-Apply migration 14 before upgrading the API. All nine endpoints require a bearer session. Use `limit` (1–100, default 20) and zero-based `offset`. Invalid pagination or country syntax returns 400. Individual lists return arrays, including an empty array for no matches.
+Apply migrations through 16 before upgrading the API. All nine endpoints require a bearer session. Use `limit` (1–100, default 20) and zero-based `offset`. Invalid pagination or country syntax returns 400. Individual lists return arrays, including an empty array for no matches.
 
 | Route | Behavior |
 |---|---|
@@ -203,6 +239,12 @@ Apply migration 14 before upgrading the API. All nine endpoints require a bearer
 | GET /playlists/featured | Public playlists in editorial position order with at least one playable track. Includes track_count and the first available cover in track order. |
 
 Personal and popular rankings use all-time qualified plays unless a time window is specified. Global popularity requires at least one play. The feed excludes removed, private and unready songs. Likes are resolved for the requesting listener.
+
+### Timed lyrics
+
+The existing `track_lyrics.lyrics` column stores the source. No additional migration is needed. Use one LRC timestamp per line, in strictly increasing order, with optional fractional seconds (one to three digits). A timestamp without words marks an instrumental gap. The input limit is 128 KiB and 1,000 timed lines. Mixing timed and untimed lyrics, repeated timestamps, and invalid seconds are rejected. Existing plain lyrics remain available.
+
+The listener API strips timestamps from `lyrics` and exposes each timed line as `{"start_ms":2500,"text":"First line"}` in `lines`. Times are absolute milliseconds from the beginning of the track. A line remains active until the next start time. Plain lyrics return an empty array.
 
 ### Loading Home
 
@@ -225,7 +267,7 @@ The response has a `sections` array and `next_offset`. Each section contains `ke
 
 The client can supply an optional two-letter country code on `POST /plays`. For example, send `{"track_id":42,"seconds_listened":35,"country_code":"KH"}`. The server uppercases the value and records it on qualified plays. This is a client-reported market, independent of the track's country of origin. The server does not infer location. Older plays and plays without a market count only toward global and personal statistics. Nonempty chart rankings can take up to 60 seconds to refresh. An empty regional chart stays empty until it has matching plays.
 
-Run the Home test against a fresh, disposable database migrated through 14 and a local Redis instance.
+Run the Home test against a fresh, disposable database migrated through 16 and a local Redis instance.
 
 ```sh
 HOME_TEST_DATABASE_URL="$TEST_DATABASE_URL" TEST_REDIS_URL=redis://127.0.0.1:6379/15 go test -count=1 -run TestHomeFeed ./internal/catalog

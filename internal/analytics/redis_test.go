@@ -13,19 +13,19 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/catalog"
 	"musicapp/internal/media"
 	"musicapp/internal/platform/cache"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 func TestRedisActivity(t *testing.T) {
 	ctx := t.Context()
 	dbURL, redisURL := os.Getenv("ACTIVITY_TEST_DATABASE_URL"), os.Getenv("TEST_REDIS_URL")
 	if dbURL == "" || redisURL == "" {
-		t.Skip("requires migrated disposable PostgreSQL and Redis")
+		t.Skip("requires migrated disposable MySQL and Redis")
 	}
 	must := func(err error) {
 		t.Helper()
@@ -33,7 +33,7 @@ func TestRedisActivity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := pgxpool.New(ctx, dbURL)
+	db, err := storedb.Connect(ctx, dbURL)
 	must(err)
 	defer db.Close()
 	shared, err := cache.Open(ctx, redisURL)
@@ -51,9 +51,9 @@ func TestRedisActivity(t *testing.T) {
 	listener, lid := login()
 	var artist, track int64
 	title := rand.Text()
-	must(db.QueryRow(ctx, "INSERT INTO artists(owner_id,name,username) VALUES($1,'Example',$2) RETURNING id", uid, strings.ToLower(rand.Text())).Scan(&artist))
-	must(db.QueryRow(ctx, `INSERT INTO tracks(owner_id,title,status,visibility,published_at,rights_confirmed_at,duration_sec,original_key,hls_manifest_key)
- VALUES($1,$2,'ready','public',now(),now(),40,$2,'master.m3u8') RETURNING id`, uid, title).Scan(&track))
+	must(db.InsertID(ctx, "INSERT INTO artists(owner_id,name,username) VALUES($1,'Example',$2)", uid, strings.ToLower(rand.Text())).Scan(&artist))
+	must(db.InsertID(ctx, `INSERT INTO tracks(owner_id,title,status,visibility,published_at,rights_confirmed_at,duration_sec,original_key,hls_manifest_key)
+ VALUES($1,$2,'ready','public',now(6),now(6),40,$2,'master.m3u8')`, uid, title).Scan(&track))
 	_, err = db.Exec(ctx, "INSERT INTO track_artists(track_id,artist_id,role) VALUES($1,$2,'main')", track, artist)
 	must(err)
 
@@ -87,7 +87,7 @@ func TestRedisActivity(t *testing.T) {
 	if ttl <= 0 || ttl > time.Minute {
 		t.Fatal("session not cached", ttl)
 	}
-	// A hit must not touch PostgreSQL.
+	// A hit must not touch MySQL.
 	if _, err := auth.NewService(nil, nil, "test").WithCache(shared).UserByToken(ctx, listener); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestRedisActivity(t *testing.T) {
 	if !strings.Contains(request(owner, "POST", "/plays", data, 200), "true") {
 		t.Fatal("second user not counted")
 	}
-	_, err = db.Exec(ctx, "UPDATE plays SET played_at=now()-interval '2 days' WHERE user_id=$1", lid)
+	_, err = db.Exec(ctx, "UPDATE plays SET played_at=now(6)-INTERVAL 2 day WHERE user_id=$1", lid)
 	must(err)
 	shared.Client.Del(ctx, playKey)
 	if !strings.Contains(request(listener, "POST", "/plays", data, 200), "true") {

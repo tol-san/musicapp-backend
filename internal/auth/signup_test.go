@@ -12,11 +12,11 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 
 	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/mailer"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 type signupMailbox struct {
@@ -29,14 +29,14 @@ func (m *signupMailbox) Send(_ context.Context, _, _ string, body mailer.Body) e
 	return m.err
 }
 
-// Run against a migrated, disposable PostgreSQL database.
+// Run against a migrated, disposable MySQL database.
 func TestSignup(t *testing.T) {
 	url := os.Getenv("SIGNUP_TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("set SIGNUP_TEST_DATABASE_URL to enable PostgreSQL integration tests")
+		t.Skip("set SIGNUP_TEST_DATABASE_URL to enable MySQL integration tests")
 	}
 	ctx := t.Context()
-	db, err := pgxpool.New(ctx, url)
+	db, err := storedb.Connect(ctx, url)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestSignup(t *testing.T) {
 
 	// Use a separate account so earlier signup requests do not consume its hourly quota.
 	resetEmail := strings.ToLower(rand.Text()) + "@example.com"
-	if _, err := db.Exec(ctx, "INSERT INTO users(email,password_hash,email_verified_at) VALUES($1,$2,now())", resetEmail, hash); err != nil {
+	if _, err := db.Exec(ctx, "INSERT INTO users(email,password_hash,email_verified_at) VALUES($1,$2,now(6))", resetEmail, hash); err != nil {
 		t.Fatal(err)
 	}
 	request := map[string]any{"email": resetEmail}
@@ -190,7 +190,7 @@ func TestSignup(t *testing.T) {
 	latest := verify()
 	post("password/reset", reset, 401)
 	reset["grant"] = latest
-	if _, err := db.Exec(ctx, "UPDATE login_tokens SET expires_at=now()-interval '1 minute' WHERE reset_grant=$1", tokenHash(latest)); err != nil {
+	if _, err := db.Exec(ctx, "UPDATE login_tokens SET expires_at=now(6)-INTERVAL 1 minute WHERE reset_grant=$1", tokenHash(latest)); err != nil {
 		t.Fatal(err)
 	}
 	post("password/reset", reset, 401)

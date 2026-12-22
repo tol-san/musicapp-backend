@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/trackinfo"
 )
 
@@ -21,16 +22,20 @@ func (s *Service) savePlayback(w http.ResponseWriter, r *http.Request) {
 	}
 	// Lock the track for this statement so unpublishing cannot race the visibility check.
 	var saved bool
-	err := s.db.QueryRow(r.Context(), `WITH song AS (
- SELECT id,duration_sec FROM published_tracks WHERE id=$2 FOR SHARE
- ), saved AS (
- INSERT INTO playback_state(user_id,track_id,position_ms,shuffle_enabled,repeat_mode)
- SELECT $1,id,$3,coalesce($4::boolean,false),coalesce($5::text,'off') FROM song
- WHERE $3::bigint<=duration_sec::bigint*1000
- ON CONFLICT(user_id) DO UPDATE SET track_id=excluded.track_id,position_ms=excluded.position_ms,
- shuffle_enabled=coalesce($4,playback_state.shuffle_enabled),repeat_mode=coalesce($5,playback_state.repeat_mode)
- RETURNING 1)
- SELECT EXISTS(SELECT FROM saved) FROM song`, uid(r), in.Track, *in.Position, in.Shuffle, in.Repeat).Scan(&saved)
+	err := storedb.BeginFunc(r.Context(), s.db, func(tx storedb.Tx) error {
+		var duration int64
+		if err := tx.QueryRow(r.Context(), "SELECT duration_sec FROM published_tracks WHERE id=$1 FOR SHARE", in.Track).Scan(&duration); err != nil {
+			return err
+		}
+		if *in.Position > duration*1000 {
+			return nil
+		}
+		saved = true
+		_, err := tx.Exec(r.Context(), `INSERT INTO playback_state(user_id,track_id,position_ms,shuffle_enabled,repeat_mode)
+ VALUES($1,$2,$3,coalesce($4,false),coalesce($5,'off'))
+ ON DUPLICATE KEY UPDATE track_id=$2, position_ms=$3,shuffle_enabled=coalesce($4,shuffle_enabled),repeat_mode=coalesce($5,repeat_mode)`, uid(r), in.Track, *in.Position, in.Shuffle, in.Repeat)
+		return err
+	})
 	if err != nil {
 		respond(w, 0, nil, err)
 		return
@@ -43,8 +48,8 @@ func (s *Service) savePlayback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) playback(w http.ResponseWriter, r *http.Request) {
-	s.one(w, r, `SELECT jsonb_build_object('track_id',p.track_id,'position_ms',p.position_ms,
- 'shuffle_enabled',p.shuffle_enabled,'repeat_mode',p.repeat_mode,'updated_at',p.updated_at,
+	s.one(w, r, `SELECT JSON_OBJECT('track_id',p.track_id,'position_ms',p.position_ms,
+ 'shuffle_enabled',CAST(IF(p.shuffle_enabled,'true','false') AS JSON),'repeat_mode',p.repeat_mode,'updated_at',DATE_FORMAT(p.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),
  'track',`+trackinfo.Card+`) FROM playback_state p JOIN published_tracks t ON t.id=p.track_id
  WHERE p.user_id=$1`, uid(r))
 }

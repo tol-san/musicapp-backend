@@ -16,9 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/platform/storage"
 )
 
@@ -76,7 +75,15 @@ func artwork(w http.ResponseWriter, r *http.Request) []byte {
 	return buf.Bytes()
 }
 
-func (s *Service) uploadArtwork(album bool) http.HandlerFunc {
+type artworkTarget int
+
+const (
+	artistImage artworkTarget = iota
+	albumCover
+	trackCover
+)
+
+func (s *Service) uploadArtwork(target artworkTarget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.art == nil {
 			httpx.Error(w, 503, "artwork storage unavailable")
@@ -90,9 +97,15 @@ func (s *Service) uploadArtwork(album bool) http.HandlerFunc {
 		update := "UPDATE artists SET image_url=$1 WHERE owner_id=$2"
 		field := "image_url"
 		args := []any{uid(r)}
-		if album {
+		switch target {
+		case albumCover:
 			lookup = "SELECT cover_url FROM albums WHERE artist_id=(SELECT id FROM artists WHERE owner_id=$1) AND id=$2"
 			update = "UPDATE albums SET cover_url=$1 WHERE artist_id=(SELECT id FROM artists WHERE owner_id=$2) AND id=$3"
+			field = "cover_url"
+			args = append(args, id(r))
+		case trackCover:
+			lookup = "SELECT cover_url FROM tracks WHERE owner_id=$1 AND id=$2 AND removed_at IS NULL"
+			update = "UPDATE tracks SET cover_url=$1 WHERE owner_id=$2 AND id=$3 AND removed_at IS NULL"
 			field = "cover_url"
 			args = append(args, id(r))
 		}
@@ -111,18 +124,18 @@ func (s *Service) uploadArtwork(album bool) http.HandlerFunc {
 			respond(w, 0, nil, err)
 			return
 		}
-		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		err := storedb.BeginFunc(ctx, s.db, func(tx storedb.Tx) error {
 			if err := tx.QueryRow(ctx, lookup+" FOR UPDATE", args...).Scan(&old); err != nil {
 				return err
 			}
 			tag, err := tx.Exec(ctx, update, append([]any{url}, args...)...)
 			if err == nil && tag.RowsAffected() == 0 {
-				return pgx.ErrNoRows
+				return storedb.ErrNoRows
 			}
 			return err
 		})
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+			if errors.Is(err, storedb.ErrNoRows) {
 				s.art.discard(ctx, &url)
 			}
 			respond(w, 0, nil, err)

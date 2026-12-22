@@ -5,18 +5,16 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"musicapp/internal/auth"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/trackinfo"
 )
 
-// Service executes catalog searches against PostgreSQL using pg_trgm similarity and ILIKE.
-type Service struct{ db *pgxpool.Pool }
+// Service executes catalog searches against MySQL using case-insensitive substring and prefix ranking.
+type Service struct{ db *storedb.Pool }
 
 // NewService creates a new search Service backed by db.
-func NewService(db *pgxpool.Pool) *Service { return &Service{db: db} }
+func NewService(db *storedb.Pool) *Service { return &Service{db: db} }
 
 type ArtistHit struct {
 	ID       int64   `json:"id"`
@@ -53,19 +51,19 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 		SELECT `+trackinfo.Card+`
         FROM published_tracks t
 		WHERE (
-		  t.title ILIKE $3 OR t.title % $2 OR EXISTS (
+		  t.title COLLATE utf8mb4_0900_as_ci LIKE $3 OR EXISTS (
 		    SELECT 1 FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
-		    WHERE ta.track_id = t.id AND (a.name ILIKE $3 OR a.name % $2)))
+		    WHERE ta.track_id = t.id AND (a.name COLLATE utf8mb4_0900_as_ci LIKE $3)))
 		ORDER BY GREATEST(
-		  similarity(t.title, $2),
-		  COALESCE((SELECT max(similarity(a.name, $2))
+		  (LOCATE(LOWER($2),LOWER(t.title))=1),
+		  COALESCE((SELECT max((LOCATE(LOWER($2),LOWER(a.name))=1))
 		            FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
 		            WHERE ta.track_id = t.id), 0)) DESC, t.id DESC
 		LIMIT $4`, auth.UserFrom(ctx).ID, q, like, limit)
 	if err != nil {
 		return res, err
 	}
-	res.Tracks, err = pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+	res.Tracks, err = storedb.CollectRows(rows, storedb.RowTo[json.RawMessage])
 	if err != nil {
 		return res, err
 	}
@@ -73,8 +71,8 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	// ---- artists ----
 	ar, err := s.db.Query(ctx, `
 		SELECT id, name, image_url FROM artists
-		WHERE name ILIKE $2 OR name % $1
-		ORDER BY similarity(name, $1) DESC, id LIMIT $3`, q, like, limit)
+		WHERE name COLLATE utf8mb4_0900_as_ci LIKE $2
+		ORDER BY (LOCATE(LOWER($1),LOWER(name))=1) DESC, id LIMIT $3`, q, like, limit)
 	if err != nil {
 		return res, err
 	}
@@ -94,8 +92,8 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	al, err := s.db.Query(ctx, `
 		SELECT al.id, al.title, ar.name, al.cover_url
 		FROM albums al JOIN artists ar ON ar.id = al.artist_id
-		WHERE (al.title ILIKE $2 OR al.title % $1) AND (ar.owner_id IS NULL OR EXISTS (SELECT FROM published_tracks WHERE album_id=al.id))
-		ORDER BY similarity(al.title, $1) DESC, al.id LIMIT $3`, q, like, limit)
+		WHERE (al.title COLLATE utf8mb4_0900_as_ci LIKE $2) AND (ar.owner_id IS NULL OR EXISTS (SELECT 1 FROM published_tracks WHERE album_id=al.id))
+		ORDER BY (LOCATE(LOWER($1),LOWER(al.title))=1) DESC, al.id LIMIT $3`, q, like, limit)
 	if err != nil {
 		return res, err
 	}

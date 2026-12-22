@@ -7,9 +7,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
+
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 )
 
 func validPassword(password string) bool {
@@ -38,9 +39,11 @@ func (h *Handler) finishSignup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx)
 	var email string
-	err = tx.QueryRow(ctx, `UPDATE login_tokens SET signup_grant=NULL
- WHERE signup_grant=$1 AND signup AND expires_at>now() RETURNING email`, tokenHash(in.Grant)).Scan(&email)
-	if errors.Is(err, pgx.ErrNoRows) {
+	err = tx.QueryRow(ctx, `SELECT email FROM login_tokens WHERE signup_grant=$1 AND signup AND expires_at>now(6) FOR UPDATE`, tokenHash(in.Grant)).Scan(&email)
+	if err == nil {
+		_, err = tx.Exec(ctx, "UPDATE login_tokens SET signup_grant=NULL WHERE signup_grant=$1", tokenHash(in.Grant))
+	}
+	if errors.Is(err, storedb.ErrNoRows) {
 		httpx.Error(w, 401, "Verification expired. Go back and request a new code.")
 		return
 	}
@@ -50,10 +53,10 @@ func (h *Handler) finishSignup(w http.ResponseWriter, r *http.Request) {
 		hash, err = bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
 	}
 	if err == nil {
-		err = tx.QueryRow(ctx, `INSERT INTO users(email,display_name,email_verified_at,password_hash,news_opt_in,sharing_opt_in,last_login_at)
- VALUES ($1,$2,now(),$3,$4,$5,now()) ON CONFLICT(email) DO NOTHING RETURNING id,email,display_name`,
+		err = tx.WriteRow(ctx, `INSERT INTO users(email,display_name,email_verified_at,password_hash,news_opt_in,sharing_opt_in,last_login_at)
+ VALUES ($1,$2,now(6),$3,$4,$5,now(6))`, `SELECT id,email,display_name FROM users WHERE id=LAST_INSERT_ID()`,
 			email, strings.TrimSpace(in.Name), string(hash), in.News, in.Sharing).Scan(&user.ID, &user.Email, &user.DisplayName)
-		if errors.Is(err, pgx.ErrNoRows) {
+		if storedb.Duplicate(err) {
 			httpx.Error(w, http.StatusConflict, ErrEmailTaken.Error())
 			return
 		}

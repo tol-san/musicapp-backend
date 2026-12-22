@@ -13,15 +13,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"musicapp/internal/auth"
 	"musicapp/internal/platform/httpx"
+	storedb "musicapp/internal/platform/mysqlstore"
 	"musicapp/internal/trackinfo"
 )
 
-type Handler struct{ DB *pgxpool.Pool }
+type Handler struct{ DB *storedb.Pool }
 
 // Routes must be mounted inside RequireAuth.
 func (h Handler) Routes(r chi.Router) {
@@ -48,7 +47,7 @@ type playlist struct {
 
 const columns = "id,name,is_public,created_at,updated_at"
 
-func (p *playlist) scan(row pgx.Row) error {
+func (p *playlist) scan(row storedb.Row) error {
 	return row.Scan(&p.ID, &p.Name, &p.Public, &p.Created, &p.Updated)
 }
 
@@ -84,7 +83,7 @@ var errInput = errors.New("invalid track request")
 
 func reply(w http.ResponseWriter, code int, data any, err error) {
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, storedb.ErrNoRows):
 		httpx.Error(w, 404, "not found")
 	case errors.Is(err, errOrder), errors.Is(err, errInput):
 		httpx.Error(w, 400, err.Error())
@@ -106,7 +105,7 @@ func (h Handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p playlist
-	err := p.scan(h.DB.QueryRow(r.Context(), "INSERT INTO playlists(user_id,name,is_public) VALUES($1,$2,coalesce($3,false)) RETURNING "+columns, user(r), m.Name, m.Public))
+	err := p.scan(h.DB.WriteRow(r.Context(), "INSERT INTO playlists(user_id,name,is_public) VALUES($1,$2,coalesce($3,false))", "SELECT "+columns+" FROM playlists WHERE id=LAST_INSERT_ID()", user(r), m.Name, m.Public))
 	reply(w, 201, p, err)
 }
 
@@ -116,18 +115,18 @@ func (h Handler) mine(w http.ResponseWriter, r *http.Request) {
 		reply(w, 0, nil, err)
 		return
 	}
-	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[playlist])
+	list, err := storedb.CollectRows(rows, storedb.RowToStructByPos[playlist])
 	reply(w, 200, list, err)
 }
 
 func (h Handler) details(w http.ResponseWriter, r *http.Request) {
 	var data json.RawMessage
-	err := h.DB.QueryRow(r.Context(), `SELECT jsonb_build_object(
- 'id',p.id,'name',p.name,'is_public',p.is_public,'is_owner',p.user_id=$1,
- 'created_at',p.created_at,'updated_at',p.updated_at,
- 'tracks',COALESCE((SELECT jsonb_agg(`+trackinfo.Card+` ORDER BY pt.position)
+	err := h.DB.QueryRow(r.Context(), `SELECT JSON_OBJECT(
+ 'id',p.id,'name',p.name,'is_public',CAST(IF(p.is_public,'true','false') AS JSON),'is_owner',CAST(IF(p.user_id=$1,'true','false') AS JSON),
+ 'created_at',DATE_FORMAT(p.created_at,'%Y-%m-%dT%H:%i:%s.%fZ'),'updated_at',DATE_FORMAT(p.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),
+ 'tracks',COALESCE((SELECT CAST(CONCAT('[',GROUP_CONCAT(`+trackinfo.Card+` ORDER BY pt.position),']') AS JSON)
  FROM playlist_tracks pt JOIN published_tracks t ON t.id=pt.track_id
- WHERE pt.playlist_id=p.id),'[]'::jsonb))
+ WHERE pt.playlist_id=p.id),JSON_ARRAY()))
  FROM playlists p WHERE p.id=$2 AND (p.user_id=$1 OR p.is_public)`, user(r), param(r, "id")).Scan(&data)
 	reply(w, 200, data, err)
 }
@@ -139,27 +138,24 @@ func (h Handler) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p playlist
-	err := p.scan(h.DB.QueryRow(r.Context(), `UPDATE playlists SET name=coalesce($3,name),is_public=coalesce($4,is_public)
- WHERE id=$1 AND user_id=$2 RETURNING `+columns, param(r, "id"), user(r), m.Name, m.Public))
+	err := p.scan(h.DB.WriteRow(r.Context(), `UPDATE playlists SET name=coalesce($3,name),is_public=coalesce($4,is_public)
+ WHERE id=$1 AND user_id=$2`, `SELECT `+columns+` FROM playlists WHERE id=$1`, param(r, "id"), user(r), m.Name, m.Public))
 	reply(w, 200, p, err)
 }
 
 func (h Handler) delete(w http.ResponseWriter, r *http.Request) {
 	tag, err := h.DB.Exec(r.Context(), "DELETE FROM playlists WHERE id=$1 AND user_id=$2", param(r, "id"), user(r))
 	if err == nil && tag.RowsAffected() == 0 {
-		err = pgx.ErrNoRows
+		err = storedb.ErrNoRows
 	}
 	reply(w, 204, nil, err)
 }
 
 func (h Handler) like(w http.ResponseWriter, r *http.Request) {
 	// A repeated like keeps its original timestamp and sort order.
-	var available bool
-	err := h.DB.QueryRow(r.Context(), `WITH available AS (SELECT id FROM published_tracks WHERE id=$1),
- liked AS (INSERT INTO liked_tracks(user_id,track_id) SELECT $2,id FROM available ON CONFLICT DO NOTHING)
- SELECT EXISTS(SELECT FROM available)`, param(r, "id"), user(r)).Scan(&available)
-	if err == nil && !available {
-		err = pgx.ErrNoRows
+	result, err := h.DB.Exec(r.Context(), `INSERT INTO liked_tracks(user_id,track_id) SELECT $2,id FROM published_tracks WHERE id=$1 ON DUPLICATE KEY UPDATE liked_at=liked_tracks.liked_at`, param(r, "id"), user(r))
+	if err == nil && result == 0 {
+		err = storedb.ErrNoRows
 	}
 	reply(w, 204, nil, err)
 }
@@ -176,8 +172,8 @@ func (h Handler) unlike(w http.ResponseWriter, r *http.Request) {
 
 func (h Handler) liked(w http.ResponseWriter, r *http.Request) {
 	var data json.RawMessage
-	err := h.DB.QueryRow(r.Context(), `SELECT coalesce(jsonb_agg(`+trackinfo.Card+`||jsonb_build_object('liked_at',l.liked_at)
- ORDER BY l.liked_at DESC,l.track_id DESC),'[]'::jsonb)
+	err := h.DB.QueryRow(r.Context(), `SELECT coalesce(CAST(CONCAT('[',GROUP_CONCAT(JSON_MERGE_PRESERVE(`+trackinfo.Card+`,JSON_OBJECT('liked_at',DATE_FORMAT(l.liked_at,'%Y-%m-%dT%H:%i:%s.%fZ')))
+ ORDER BY l.liked_at DESC,l.track_id DESC),']') AS JSON),JSON_ARRAY())
  FROM liked_tracks l JOIN published_tracks t ON t.id=l.track_id WHERE l.user_id=$1`, user(r)).Scan(&data)
 	reply(w, 200, data, err)
 }
