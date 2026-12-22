@@ -118,7 +118,15 @@ func (s *Service) artist(w http.ResponseWriter, r *http.Request) {
 		respond(w, 0, nil, err)
 		return
 	}
-	s.one(w, r, `SELECT JSON_MERGE_PRESERVE(`+artistJSON+`,JSON_OBJECT('tracks',coalesce((
+	s.one(w, r, `SELECT JSON_MERGE_PRESERVE(`+artistJSON+`,JSON_OBJECT(
+ 'monthly_listeners',(SELECT count(DISTINCT p.user_id) FROM track_artists ta
+   JOIN published_tracks pt ON pt.id=ta.track_id JOIN plays p ON p.track_id=pt.id
+   WHERE ta.artist_id=a.id AND p.played_at>=now(6)-INTERVAL 28 DAY AND p.played_at<now(6)),
+ 'track_count',(SELECT count(*) FROM track_artists ta JOIN published_tracks pt ON pt.id=ta.track_id WHERE ta.artist_id=a.id),
+ 'first_release_year',(SELECT year(min(coalesce(pt.release_date,date(pt.published_at)))) FROM track_artists ta
+   JOIN published_tracks pt ON pt.id=ta.track_id WHERE ta.artist_id=a.id),
+ 'album_count',(SELECT count(*) `+visibleAlbums+` AND al.artist_id=$2),
+ 'tracks',coalesce((
  SELECT CAST(CONCAT('[',GROUP_CONCAT(`+trackinfo.Card+` ORDER BY t.published_at DESC,t.id DESC),']') AS JSON)
  FROM published_tracks t WHERE t.id IN (SELECT j.id FROM JSON_TABLE($3,'$[*]' COLUMNS(id BIGINT PATH '$')) j)
  ),JSON_ARRAY()))) FROM artists a WHERE a.id=$2`, uid(r), artistID, ranks)

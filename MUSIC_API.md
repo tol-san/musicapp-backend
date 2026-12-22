@@ -78,7 +78,7 @@ All five routes below require a session.
 | POST /reports | Send `{"track_id":1,"reason":"Incorrect attribution"}`. Returns 201 once per user and published track, then 409. |
 | GET /tracks/top | Up to 50 published tracks ordered by all-time plays |
 | GET /tracks/trending | Up to 50 published tracks ordered by plays in the last 24 hours. Use ?country=KH for Cambodia. |
-| GET /artists/{id} | Artist profile with up to 50 most recently published tracks |
+| GET /artists/{id} | Artist profile with up to 50 most recently published tracks. Includes `monthly_listeners` (distinct listeners over the rolling past 28 days on currently published credited tracks), `track_count`, `first_release_year` (earliest credited release or publication year), and `album_count` (published albums with visible tracks). |
 
 Redis suppresses repeat plays for five minutes per listener and track. A MySQL transaction serializes cache misses for that pair so a Redis restart cannot double-count them. The listening duration is reported by the client. It is not independent proof of playback.
 

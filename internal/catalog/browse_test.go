@@ -41,7 +41,7 @@ func TestListenerCatalog(t *testing.T) {
 		return tok, u.ID
 	}
 	a, viewer := login()
-	b, _ := login()
+	b, otherViewer := login()
 	router := chi.NewRouter()
 	guard := auth.NewHandler(svc, nil).RequireAuth
 
@@ -139,6 +139,18 @@ func TestListenerCatalog(t *testing.T) {
 		if strings.Contains(call(b, "GET", p, "", 200), `"is_liked":true`) {
 			t.Fatal("like leaked", p)
 		}
+	}
+	// Repeat plays count once. Old plays and private tracks do not add listeners.
+	exec("INSERT INTO plays(user_id,track_id,played_at,seconds_listened) VALUES($1,$2,now(6),40),($3,$2,now(6)-INTERVAL 29 DAY,40),($3,$4,now(6),40)", viewer, x, otherViewer, z)
+	var profile struct {
+		Listeners int `json:"monthly_listeners"`
+		Songs     int `json:"track_count"`
+		Albums    int `json:"album_count"`
+		FirstYear int `json:"first_release_year"`
+	}
+	check(json.Unmarshal([]byte(get(artistPath)), &profile))
+	if profile.Listeners != 1 || profile.Songs != 2 || profile.Albums != 1 || profile.FirstYear == 0 {
+		t.Fatalf("unexpected artist statistics: %+v", profile)
 	}
 	save := func(id int64, fields string, status int) {
 		t.Helper()
