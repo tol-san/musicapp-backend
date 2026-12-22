@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 
 	"musicapp/internal/auth"
 	storedb "musicapp/internal/platform/mysqlstore"
@@ -12,8 +13,11 @@ import (
 
 // Service ranks catalog matches with optional Meilisearch and hydrates them from MySQL.
 type Service struct {
-	db    *storedb.Pool
-	meili *meili
+	db             *storedb.Pool
+	meili          *meili
+	mysqlSearches  atomic.Uint64
+	meiliSearches  atomic.Uint64
+	lookupFailures atomic.Uint64
 }
 
 // NewService creates a new search Service backed by db.
@@ -38,7 +42,7 @@ type Results struct {
 	Albums  []AlbumHit        `json:"albums"`
 }
 
-// escapeLike makes user input safe inside an ILIKE pattern.
+// escapeLike makes user input safe inside a LIKE pattern.
 func escapeLike(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
@@ -46,28 +50,36 @@ func escapeLike(s string) string {
 
 // Search queries ready tracks, artists, and albums matching q, returning up to limit hits per category.
 func (s *Service) Search(ctx context.Context, q string, limit int) (Results, error) {
+	return s.searchPage(ctx, q, limit, 0)
+}
+
+func (s *Service) searchPage(ctx context.Context, q string, limit, offset int) (Results, error) {
 	if s.meili != nil && s.meili.ready.Load() {
-		if ids, err := s.meili.lookup(ctx, q, limit); err == nil {
+		if ids, err := s.meili.lookup(ctx, q, limit, offset); err == nil {
+			s.meiliSearches.Add(1)
 			return s.ranked(ctx, ids)
 		}
+		s.lookupFailures.Add(1)
 	}
+	s.mysqlSearches.Add(1)
 	like := "%" + escapeLike(q) + "%"
 	res := Results{Tracks: []json.RawMessage{}, Artists: []ArtistHit{}, Albums: []AlbumHit{}}
 
-	// ---- tracks (title or any artist name) ----
+	// ---- tracks (title, album or any artist name) ----
 	rows, err := s.db.Query(ctx, `
 		SELECT `+trackinfo.Card+`
         FROM published_tracks t
 		WHERE (
+          EXISTS (SELECT 1 FROM albums al WHERE al.id=t.album_id AND al.title COLLATE utf8mb4_0900_as_ci LIKE $3) OR
 		  t.title COLLATE utf8mb4_0900_as_ci LIKE $3 OR EXISTS (
 		    SELECT 1 FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
 		    WHERE ta.track_id = t.id AND (a.name COLLATE utf8mb4_0900_as_ci LIKE $3)))
-		ORDER BY GREATEST(
+		ORDER BY (t.title COLLATE utf8mb4_0900_as_ci = $2) DESC, GREATEST(
 		  (LOCATE(LOWER($2),LOWER(t.title))=1),
 		  COALESCE((SELECT max((LOCATE(LOWER($2),LOWER(a.name))=1))
 		            FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
 		            WHERE ta.track_id = t.id), 0)) DESC, t.id DESC
-		LIMIT $4`, auth.UserFrom(ctx).ID, q, like, limit)
+		LIMIT $4 OFFSET $5`, auth.UserFrom(ctx).ID, q, like, limit, offset)
 	if err != nil {
 		return res, err
 	}
@@ -80,7 +92,7 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	ar, err := s.db.Query(ctx, `
 		SELECT id, name, image_url FROM artists
 		WHERE name COLLATE utf8mb4_0900_as_ci LIKE $2
-		ORDER BY (LOCATE(LOWER($1),LOWER(name))=1) DESC, id LIMIT $3`, q, like, limit)
+		ORDER BY (name COLLATE utf8mb4_0900_as_ci = $1) DESC, (LOCATE(LOWER($1),LOWER(name))=1) DESC, id LIMIT $3 OFFSET $4`, q, like, limit, offset)
 	if err != nil {
 		return res, err
 	}
@@ -93,8 +105,8 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	al, err := s.db.Query(ctx, `
 		SELECT al.id, al.title, ar.name, al.cover_url
 		FROM albums al JOIN artists ar ON ar.id = al.artist_id
-		WHERE `+albumVisibility+` AND al.title COLLATE utf8mb4_0900_as_ci LIKE $2
-		ORDER BY (LOCATE(LOWER($1),LOWER(al.title))=1) DESC, al.id LIMIT $3`, q, like, limit)
+		WHERE `+albumVisibility+` AND (al.title COLLATE utf8mb4_0900_as_ci LIKE $2 OR ar.name COLLATE utf8mb4_0900_as_ci LIKE $2)
+		ORDER BY (al.title COLLATE utf8mb4_0900_as_ci = $1) DESC, (LOCATE(LOWER($1),LOWER(al.title))=1) DESC, al.id LIMIT $3 OFFSET $4`, q, like, limit, offset)
 	if err != nil {
 		return res, err
 	}

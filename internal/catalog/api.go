@@ -11,9 +11,10 @@ import (
 )
 
 type Service struct {
-	db    *storedb.Pool
-	cache *cache.Store
-	art   *ArtworkStore
+	db       *storedb.Pool
+	cache    *cache.Store
+	art      *ArtworkStore
+	rankings rankingCache
 }
 
 func New(db *storedb.Pool) *Service { return &Service{db: db} }

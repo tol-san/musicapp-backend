@@ -198,6 +198,7 @@ type ctxKey struct{}
 
 func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		tok := bearer(r)
 
 		if tok == "" {
@@ -206,12 +207,17 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 		}
 
 		u, err := h.svc.UserByToken(r.Context(), tok)
-		if err != nil {
+		if errors.Is(err, ErrUnauthorized) {
 			httpx.Error(w, 401, "unauthorized")
 			return
 		}
 
-		w.Header().Set("Cache-Control", "private, no-store")
+		if err != nil {
+			slog.Error("session lookup failed", "err", err)
+			w.Header().Set("Retry-After", "5")
+			httpx.Error(w, http.StatusServiceUnavailable, "session lookup unavailable")
+			return
+		}
 		next.ServeHTTP(
 			w,
 			r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)),

@@ -19,6 +19,7 @@ import (
 	"musicapp/internal/media"
 	"musicapp/internal/platform/cache"
 	storedb "musicapp/internal/platform/mysqlstore"
+	"musicapp/internal/search"
 )
 
 func TestRedisActivity(t *testing.T) {
@@ -60,6 +61,7 @@ func TestRedisActivity(t *testing.T) {
 	r := chi.NewRouter()
 	ah := auth.NewHandler(svc, nil)
 	ah.Routes(r)
+	search.NewHandler(search.NewService(db)).WithCache(shared).Routes(r, ah.RequireAuth)
 	h := Handler{DB: db, Cache: shared}
 	r.Group(func(r chi.Router) {
 		r.Use(ah.RequireAuth)
@@ -83,14 +85,9 @@ func TestRedisActivity(t *testing.T) {
 	}
 	request(listener, "GET", "/me", "", 200)
 	key := fmt.Sprintf("%ssession:%x", shared.Prefix, sha256.Sum256([]byte(listener)))
-	ttl := shared.Client.TTL(ctx, key).Val()
-	if ttl <= 0 || ttl > time.Minute {
-		t.Fatal("session not cached", ttl)
-	}
-	// A hit must not touch MySQL.
-	if _, err := auth.NewService(nil, nil, "test").WithCache(shared).UserByToken(ctx, listener); err != nil {
-		t.Fatal(err)
-	}
+	// Simulate a positive session left in Redis by the previous API release.
+	stale := fmt.Sprintf(`{"User":{"id":%d},"Expires":"2099-01-01T00:00:00Z"}`, lid)
+	must(shared.Client.Set(ctx, key, stale, time.Minute).Err())
 
 	data := fmt.Sprintf(`{"track_id":%d,"seconds_listened":19}`, track)
 	request(listener, "POST", "/plays", data, 422)
@@ -166,21 +163,29 @@ func TestRedisActivity(t *testing.T) {
 		request("", "POST", "/auth/email/start", `{"email":"Bad"}`, 400)
 	}
 	request("", "POST", "/auth/email/start", `{"email":" BAD "}`, 429)
+	for range 120 {
+		if !shared.Allow(httptest.NewRecorder(), httptest.NewRequest("GET", "/search", nil), "search", fmt.Sprint(lid), 120, time.Minute) {
+			t.Fatal("early search rate limit")
+		}
+	}
+	request(listener, "GET", "/search?q=example", "", 429)
+	request(owner, "GET", "/search?q=example", "", 200)
 	request(listener, "POST", "/auth/logout", "", 200)
 	request(listener, "GET", "/me", "", 401)
-	if shared.Client.Get(ctx, key).Val() != "revoked" {
-		t.Fatal("revocation not cached")
-	}
-
 	// Simulate an unavailable cache without stopping the developer's Redis.
 	must(shared.Client.Close())
 	request(owner, "GET", "/me", "", 200)
 	request(owner, "GET", "/tracks/top", "", 200)
 	request(owner, "POST", "/reports", report, 503)
-	request(owner, "POST", "/auth/logout", "", 503)
 	request(owner, "POST", fmt.Sprintf("/tracks/%d/publish", track), "", 200)
 	if !strings.Contains(request(owner, "POST", "/plays", data, 200), "false") {
 		t.Fatal("database fallback counted a duplicate")
 	}
 	request(owner, "POST", fmt.Sprintf("/tracks/%d/unpublish", track), "", 200)
+	request(owner, "POST", "/auth/logout", "", 200)
+	request(owner, "GET", "/me", "", 401)
+
+	db.Close()
+	request(owner, "GET", "/me", "", 503)
+	request("", "GET", "/me", "", 401)
 }

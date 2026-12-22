@@ -73,13 +73,13 @@ The test uploads synthetic audio, checks cross-account access and duplicate requ
 
 ## Redis and listener activity
 
-Start local Redis with `docker start musicapp-dev-redis` if stopped. The API checks Redis at startup and defaults to `redis://127.0.0.1:6379/0`. For a fresh development setup use the following command and run `make migrate` through migration 16.
+Start local Redis with `docker start musicapp-dev-redis` if stopped. The API checks Redis at startup and defaults to `redis://127.0.0.1:6379/0`. For a fresh development setup use the following command and run `make migrate` through migration 0005.
 
 ```sh
 docker run -d --name musicapp-dev-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --save '' --appendonly no --maxmemory 128mb --maxmemory-policy noeviction
 ```
 
-Compose provides a private Redis service for the API. Keep it isolated because session values contain account data. Use a dedicated database and a TLS Redis URL for remote connections. Behind a reverse proxy set TRUSTED_PROXY_CIDR to its exact source network only if the proxy overwrites X-Real-IP. Otherwise the API uses the peer address and clients behind one proxy share its limits.
+Compose provides a private Redis service for the API. Keep it isolated because it holds rate limits and listener activity keys. Use a dedicated database and a TLS Redis URL for remote connections. Behind a reverse proxy set TRUSTED_PROXY_CIDR to its exact source network only if the proxy overwrites X-Real-IP. Otherwise the API uses the peer address and clients behind one proxy share its limits.
 
 All five routes below require a session.
 
@@ -93,7 +93,7 @@ All five routes below require a session.
 
 Redis suppresses repeat plays for five minutes per listener and track. A MySQL transaction serializes cache misses for that pair so a Redis restart cannot double-count them. The listening duration is reported by the client. It is not independent proof of playback.
 
-Sessions are cached by token hash for at most 60 seconds and never past their database expiry. Logout and password reset invalidate affected sessions. Chart and artist rankings are cached for 60 seconds. Each read checks visibility and loads current track details and likes for the signed-in listener. Publish, unpublish and removal retire the current catalog cache. Playback authorization always checks the database.
+Each protected request validates its token hash against the indexed MySQL session row. Legacy Redis session values are ignored. Logout and password reset revoke sessions in MySQL. A missing, expired or revoked token returns 401. A session lookup error returns 503 with Retry-After and clients should keep the current credentials. Do not mix old and new API replicas during rollout because older versions can trust cached sessions for 60 seconds. Chart and artist rankings are cached for 60 seconds. Concurrent misses share an in-flight query for the same ranking and cache generation. Each read checks visibility and loads current track details and likes for the signed-in listener. Publish, unpublish and removal retire the current catalog cache. Playback authorization always checks the database.
 
 | Redis rate limit | Default |
 |---|---|
@@ -104,8 +104,9 @@ Sessions are cached by token hash for at most 60 seconds and never past their da
 | Code verification and reset submissions per IP | 60 per 15 minutes |
 | Upload ticket requests per account | 10 per minute in addition to upload quotas |
 | Report attempts per account | 5 per hour |
+| Valid search requests per account | 120 per minute |
 
-Attempts include invalid requests. Fixed windows start on the first request. Rate-limited requests return 429 with Retry-After in seconds. Redis restarts clear counters. While Redis is unavailable after startup, session reads, catalog reads and play counting fall back to MySQL. Rate-limited actions and logout return 503 until Redis recovers. Monitor Redis memory and availability.
+Attempts include invalid requests. Fixed windows start on the first request. Rate-limited requests return 429 with Retry-After in seconds. Redis restarts clear counters. During a Redis outage after startup, session checks and logout continue through MySQL. Catalog rankings and play counting fall back to MySQL. Rate-limited actions including search return 503 until Redis recovers. Monitor Redis memory and availability.
 
 To run the Redis integration tests use an isolated Redis database and migrated disposable MySQL database.
 
@@ -154,7 +155,7 @@ Run `DISCOVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 ./interna
 
 ## Creator management
 
-These routes require a bearer session and use the current creator's profile. Apply migrations through version 16 for the current track responses. A missing or inaccessible resource returns 404.
+These routes require a bearer session and use the current creator's profile. Apply migrations through version 0005 for the current track responses. A missing or inaccessible resource returns 404.
 
 | Method and route | Request and result |
 |---|---|
@@ -180,7 +181,7 @@ Use the image bytes as the PUT body, without multipart encoding. Artwork is publ
 
 ### Track ordering and release scheduling
 
-Run `make migrate` through version 16 before starting the upgraded API. Upgrade all API replicas before enabling scheduling. The database stores pending times. The API checks immediately on startup and every 15 seconds, including overdue releases after downtime. No separate cron job is needed. Rolling back migration 16 discards schedules and engagement history.
+Run `make migrate` through version 0005 before starting the upgraded API. Upgrade all API replicas before enabling scheduling. The database stores pending times. The API checks immediately on startup and every 15 seconds, including overdue releases after downtime. No separate cron job is needed. Rolling back migration 16 discards schedules and engagement history.
 
 | Route | Behavior |
 |---|---|
@@ -200,7 +201,7 @@ Run `go test -count=1 -v ./internal/catalog -run 'TestCreator|TestArtistStudio|T
 
 ## Listener catalog and resume playback
 
-Run `make migrate` through version 16. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
+Run `make migrate` through version 0005. All routes require a bearer session. Browse lists use `limit` (1–100, default 20) and `offset` (default 0). Invalid pagination returns 400. Lists return JSON arrays, including `[]` when empty. Only published, ready, nonremoved tracks appear in listener results.
 
 | Method and path | Response |
 |---|---|
@@ -237,7 +238,7 @@ CATALOG_TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -count=1 -run TestListene
 
 ## Home feed and discovery
 
-Apply migrations through 16 before upgrading the API. All nine endpoints require a bearer session. Use `limit` (1–100, default 20) and zero-based `offset`. Invalid pagination or country syntax returns 400. Individual lists return arrays, including an empty array for no matches.
+Apply migrations through 0005 before upgrading the API. All nine endpoints require a bearer session. Use `limit` (1–100, default 20) and zero-based `offset`. Invalid pagination or country syntax returns 400. Individual lists return arrays, including an empty array for no matches.
 
 | Route | Behavior |
 |---|---|
@@ -282,7 +283,7 @@ The response has a `sections` array and `next_offset`. Each section contains `ke
 
 The client can supply an optional two-letter country code on `POST /plays`. For example, send `{"track_id":42,"seconds_listened":35,"country_code":"KH"}`. The server uppercases the value and records it on qualified plays. This is a client-reported market, independent of the track's country of origin. The server does not infer location. Older plays and plays without a market count only toward global and personal statistics. Nonempty chart rankings can take up to 60 seconds to refresh. An empty regional chart stays empty until it has matching plays.
 
-Run the Home test against a fresh, disposable database migrated through 16 and a local Redis instance.
+Run the Home test against a fresh, disposable database migrated through 0005 and a local Redis instance.
 
 ```sh
 HOME_TEST_DATABASE_URL="$TEST_DATABASE_URL" TEST_REDIS_URL=redis://127.0.0.1:6379/15 go test -count=1 -run TestHomeFeed ./internal/catalog
@@ -290,7 +291,11 @@ HOME_TEST_DATABASE_URL="$TEST_DATABASE_URL" TEST_REDIS_URL=redis://127.0.0.1:637
 
 ## Catalog search on a single EC2 host
 
-Authenticated `GET /search?q=...&limit=20` returns tracks, artists and albums.
+Authenticated `GET /search?q=...&limit=20&offset=0` returns tracks, artists and albums.
+Use 2–100 Unicode code points after trimming. Both engines apply the same limit
+(1–50, default 20) and offset per category, within the first 1,000 matches.
+Invalid inputs return 400. Albums require a published track. A removed track
+can shorten a page while the index catches up.
 The API uses Meilisearch for ranking and MySQL for publication checks and
 viewer-specific track cards. Until initial indexing succeeds or if search
 requests fail, the API uses its existing MySQL substring search.
@@ -299,14 +304,36 @@ requests fail, the API uses its existing MySQL substring search.
   2 GiB RAM and the persistent `meilidata` volume. No inbound port is needed.
 - Set `MEILI_MASTER_KEY` in the host's private `.env.production` using
   `openssl rand -hex 32`. Keep the same value across restarts. The release
-  script generates one when absent. The API defaults to that key unless
+  script generates one when absent or blank. The API defaults to that key unless
   `MEILI_API_KEY` is provided with access to search, read/write/delete documents,
   create indexes and read tasks on tracks, artists and albums.
 - For the first deployment back up the existing Compose and environment files,
   install the updated Compose file and deploy script together, then deploy the
   matching API release. Check `docker compose --env-file .env.production logs
   --tail=50 api meilisearch` for `Meilisearch indexes ready` and check API health.
-- A single API process compares the full test catalog with stored documents on
-  startup and 30 seconds after each pass. Only changes and deletions are sent.
-  This is designed for a small test catalog. Switch to incremental change
-  tracking before importing a large catalog. MySQL remains the source of truth.
+- Apply `mysql/0005_search_changes.sql` with a schema administrator before
+  starting the new API. The Docker migration service includes this file.
+  MySQL triggers queue changes to tracks, artist credits, artists and albums
+  in the same transaction as each edit, including imports and scheduled releases.
+  Each affected document has at most one pending row. With Meilisearch disabled,
+  pending rows remain available for a future bootstrap.
+- Run one indexing API process per deployment. It polls every two seconds,
+  processes up to 500 changes at once, and acknowledges only the revisions
+  confirmed by completed Meilisearch tasks. Failures back off from one second
+  to one minute. A full in-memory comparison runs on startup, after a missing
+  index is detected, and every six hours. Allow memory for the largest category.
+- `GET /health` checks process liveness. `GET /ready` checks MySQL and Redis
+  with a two-second deadline. Meilisearch is optional because MySQL can search.
+  `GET /admin/health` requires an authenticated admin and includes Redis memory
+  and error counters, ranking hits and misses, indexing backlog, last poll,
+  failures and search counts. API counters reset on restart.
+
+### Search integration checks
+
+Use an empty, migrated MySQL test database and a dedicated disposable
+Meilisearch instance. This test replaces documents in all three indexes.
+Never set these variables to live services. Set TEST_MEILI_KEY if required.
+
+```sh
+SEARCH_TEST_DATABASE_URL="$TEST_DATABASE_URL" TEST_MEILI_URL=http://127.0.0.1:7700 go test -count=1 ./internal/search
+```

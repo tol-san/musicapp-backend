@@ -134,7 +134,7 @@ func main() {
 	if cfg.MeiliURL != "" {
 		searchSvc.StartMeili(ctx, cfg.MeiliURL, cfg.MeiliAPIKey)
 	}
-	search.NewHandler(searchSvc).Routes(r, authH.RequireAuth)
+	search.NewHandler(searchSvc).WithCache(shared).Routes(r, authH.RequireAuth)
 
 	signer, err := media.NewSigner(cfg.MediaCDNURL, cfg.MediaSigningSecret)
 	if err != nil {
@@ -152,8 +152,11 @@ func main() {
 		media.NewHandler(mediaSvc, signer).WithCache(shared).Routes(r)
 		analytics.Handler{DB: pool, Cache: shared}.Routes(r)
 	})
+	checks := health{pool, shared, searchSvc, cat}
+	r.Get("/ready", checks.ready)
 	r.Route("/admin", func(r chi.Router) {
 		r.Use(authH.RequireAuth, auth.RequireAdmin(cfg.AdminEmails))
+		r.Get("/health", checks.details)
 		cat.AdminRoutes(r)
 	})
 

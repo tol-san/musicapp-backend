@@ -33,6 +33,7 @@ for file in compose.yaml deploy.sh; do
 done
 cp .env.production "$stage/env.before"
 cp .env.production "$stage/env.next"
+sed -i -E "/^MEILI_MASTER_KEY=[[:space:]]*$/d" "$stage/env.next"
 if ! grep -q "^MEILI_MASTER_KEY=" "$stage/env.next"; then
   key=$(openssl rand -hex 32)
   printf "\nMEILI_MASTER_KEY=%s\n" "$key" >> "$stage/env.next"

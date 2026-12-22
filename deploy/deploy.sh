@@ -6,7 +6,13 @@ cd "$(dirname "$0")"
 env_file=.env.production
 unset APP_VERSION DOCKERHUB_USERNAME
 compose() { docker compose --env-file "$env_file" -f compose.yaml "$@"; }
-health() { curl -fsS --max-time 3 http://127.0.0.1:8080/health | grep -qx ok; }
+health() {
+  local code
+  curl -fsS --max-time 3 http://127.0.0.1:8080/health | grep -qx ok || return 1
+  code=$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ready) || return 1
+  # Older rollback images only expose /health.
+  [[ $code == 200 || $code == 404 ]]
+}
 
 [[ $# == 1 || $# == 2 ]] || { echo "Usage: $0 status | x.y.z [Docker Hub username]" >&2; exit 2; }
 if [[ $1 == status ]]; then
@@ -42,6 +48,8 @@ elif [[ $previous == mysql-v1 ]]; then
   echo "Specify the Docker Hub username for the first published release" >&2
   exit 2
 fi
+# Replace an empty template entry without rotating an existing key.
+sed -i -E '/^MEILI_MASTER_KEY=[[:space:]]*$/d' "$candidate"
 if ! grep -q '^MEILI_MASTER_KEY=' "$candidate"; then
   key=$(openssl rand -hex 32)
   printf '\nMEILI_MASTER_KEY=%s\n' "$key" >> "$candidate"

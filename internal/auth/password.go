@@ -147,18 +147,7 @@ func (s *Service) changePassword(ctx context.Context, tx storedb.Tx, email, pass
 	if err != nil {
 		return "", User{}, err
 	}
-	rows, err := tx.Query(ctx, "SELECT token_hash FROM sessions WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>now(6) FOR UPDATE", user.ID)
-	if err != nil {
-		return "", User{}, err
-	}
-	hashes, err := storedb.CollectRows(rows, storedb.RowTo[string])
-	if err != nil {
-		return "", User{}, err
-	}
 	if _, err = tx.Exec(ctx, "UPDATE sessions SET revoked_at=now(6) WHERE user_id=$1 AND revoked_at IS NULL", user.ID); err != nil {
-		return "", User{}, err
-	}
-	if err = s.revokeCached(ctx, hashes); err != nil {
 		return "", User{}, err
 	}
 	return createLoginSession(ctx, tx, user, ua)

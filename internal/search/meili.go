@@ -14,12 +14,12 @@ import (
 	storedb "musicapp/internal/platform/mysqlstore"
 )
 
-const albumVisibility = "al.published_at IS NOT NULL AND (ar.owner_id IS NULL OR EXISTS (SELECT 1 FROM published_tracks WHERE album_id=al.id))"
+const albumVisibility = "al.published_at IS NOT NULL AND EXISTS (SELECT 1 FROM published_tracks WHERE album_id=al.id)"
 
-var indexes = []struct{ name, sql string }{
-	{"tracks", `SELECT t.id,t.title,COALESCE((SELECT GROUP_CONCAT(a.name ORDER BY a.id SEPARATOR ', ') FROM track_artists ta JOIN artists a ON a.id=ta.artist_id WHERE ta.track_id=t.id),''),COALESCE(al.title,'') FROM published_tracks t LEFT JOIN albums al ON al.id=t.album_id`},
-	{"artists", "SELECT id,name,'','' FROM artists"},
-	{"albums", "SELECT al.id,al.title,ar.name,'' FROM albums al JOIN artists ar ON ar.id=al.artist_id WHERE " + albumVisibility},
+var indexes = []struct{ name, id, sql string }{
+	{"tracks", "t.id", `SELECT t.id,t.title,COALESCE((SELECT GROUP_CONCAT(a.name ORDER BY a.id SEPARATOR ', ') FROM track_artists ta JOIN artists a ON a.id=ta.artist_id WHERE ta.track_id=t.id),''),COALESCE(al.title,'') FROM published_tracks t LEFT JOIN albums al ON al.id=t.album_id`},
+	{"artists", "id", "SELECT id,name,'','' FROM artists"},
+	{"albums", "al.id", "SELECT al.id,al.title,ar.name,'' FROM albums al JOIN artists ar ON ar.id=al.artist_id WHERE " + albumVisibility},
 }
 
 type document struct {
@@ -30,9 +30,12 @@ type document struct {
 }
 
 type meili struct {
-	client   http.Client
-	url, key string
-	ready    atomic.Bool
+	client       http.Client
+	url, key     string
+	ready        atomic.Bool
+	repairNeeded atomic.Bool
+	lastSync     atomic.Int64
+	syncFailures atomic.Uint64
 }
 
 // StartMeili runs one reconciler in the single API container. Until all
@@ -40,24 +43,52 @@ type meili struct {
 func (s *Service) StartMeili(ctx context.Context, url, key string) {
 	m := &meili{url: strings.TrimRight(url, "/"), key: key}
 	s.meili = m
-	go func() {
-		for ctx.Err() == nil {
-			run, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			err := m.sync(run, s.db)
+	go m.run(ctx, s.db)
+}
+
+func (m *meili) run(ctx context.Context, db *storedb.Pool) {
+	var repairAt time.Time
+	backoff := time.Second
+	for ctx.Err() == nil {
+		var err error
+		if m.repairNeeded.Swap(false) || !time.Now().Before(repairAt) {
+			repairAt = time.Time{}
+			run, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			err = m.sync(run, db)
 			cancel()
-			if err != nil {
-				m.ready.Store(false)
-				slog.Warn("search sync failed, using MySQL", "err", err)
-			} else if !m.ready.Swap(true) {
-				slog.Info("Meilisearch indexes ready")
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(30 * time.Second):
+			if err == nil {
+				repairAt = time.Now().Add(6 * time.Hour)
 			}
 		}
-	}()
+		delay := 2 * time.Second
+		if err == nil {
+			run, cancel := context.WithTimeout(ctx, time.Minute)
+			var more bool
+			more, err = m.drain(run, db)
+			cancel()
+			if more {
+				delay = 0
+			}
+		}
+		if err != nil {
+			m.ready.Store(false)
+			m.syncFailures.Add(1)
+			slog.Warn("search sync failed, using MySQL", "err", err, "retry", backoff)
+			delay = backoff
+			backoff = min(2*backoff, time.Minute)
+		} else {
+			backoff = time.Second
+			m.lastSync.Store(time.Now().Unix())
+			if !m.repairNeeded.Load() && !m.ready.Swap(true) {
+				slog.Info("Meilisearch indexes ready")
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (m *meili) request(ctx context.Context, method, path string, in, out any) error {
@@ -71,7 +102,9 @@ func (m *meili) request(ctx context.Context, method, path string, in, out any) e
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+m.key)
+	if m.key != "" {
+		req.Header.Set("Authorization", "Bearer "+m.key)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := m.client.Do(req)
 	if err != nil {
@@ -84,19 +117,26 @@ func (m *meili) request(ctx context.Context, method, path string, in, out any) e
 		if e.Code == "index_not_found" && method == "GET" && strings.Contains(path, "/documents?") {
 			return nil
 		}
+		if e.Code == "index_not_found" {
+			m.ready.Store(false)
+			m.repairNeeded.Store(true)
+		}
 		return fmt.Errorf("meilisearch %s: %d %s", path, resp.StatusCode, e.Code)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 func (m *meili) submit(ctx context.Context, path string, data any) error {
-	var task struct{ TaskUID int64 }
+	var task struct{ TaskUID *int64 }
 	if err := m.request(ctx, "POST", path, data, &task); err != nil {
 		return err
 	}
+	if task.TaskUID == nil {
+		return fmt.Errorf("missing Meilisearch task id")
+	}
 	for {
 		var result struct{ Status string }
-		if err := m.request(ctx, "GET", fmt.Sprintf("/tasks/%d", task.TaskUID), nil, &result); err != nil {
+		if err := m.request(ctx, "GET", fmt.Sprintf("/tasks/%d", *task.TaskUID), nil, &result); err != nil {
 			return err
 		}
 		switch result.Status {
@@ -109,12 +149,12 @@ func (m *meili) submit(ctx context.Context, path string, data any) error {
 			case <-time.After(150 * time.Millisecond):
 			}
 		default:
-			return fmt.Errorf("meilisearch task %d: %s", task.TaskUID, result.Status)
+			return fmt.Errorf("meilisearch task %d: %s", *task.TaskUID, result.Status)
 		}
 	}
 }
 
-// Compare small test catalogs in memory, writing only changed documents.
+// Bootstrap and periodically repair indexes outside the incremental path.
 // Reading the persisted index also repairs missed deletes after a restart.
 func (m *meili) sync(ctx context.Context, db *storedb.Pool) error {
 	for _, idx := range indexes {
@@ -166,13 +206,21 @@ func (m *meili) reconcile(ctx context.Context, name string, docs []document) err
 		}
 		delete(old, d.ID)
 	}
+	return m.apply(ctx, path, old, changed)
+}
+
+func (m *meili) apply(ctx context.Context, path string, old map[int64]document, changed []document) error {
 	if len(old) > 0 {
 		ids := make([]int64, 0, len(old))
 		for id := range old {
 			ids = append(ids, id)
 		}
-		if err := m.submit(ctx, path+"/delete-batch", ids); err != nil {
-			return err
+		for len(ids) > 0 {
+			n := min(len(ids), 500)
+			if err := m.submit(ctx, path+"/delete-batch", ids[:n]); err != nil {
+				return err
+			}
+			ids = ids[n:]
 		}
 	}
 	for len(changed) > 0 {
@@ -185,11 +233,11 @@ func (m *meili) reconcile(ctx context.Context, name string, docs []document) err
 	return nil
 }
 
-func (m *meili) lookup(ctx context.Context, q string, limit int) ([3][]int64, error) {
+func (m *meili) lookup(ctx context.Context, q string, limit, offset int) ([3][]int64, error) {
 	var ids [3][]int64
 	queries := make([]map[string]any, 0, len(indexes))
 	for _, idx := range indexes {
-		queries = append(queries, map[string]any{"indexUid": idx.name, "q": q, "limit": limit, "attributesToRetrieve": []string{"id"}, "attributesToSearchOn": []string{"title", "artist", "album"}})
+		queries = append(queries, map[string]any{"indexUid": idx.name, "q": q, "limit": limit, "offset": offset, "attributesToRetrieve": []string{"id"}, "attributesToSearchOn": []string{"title", "artist", "album"}})
 	}
 	var response struct {
 		Results []struct {
@@ -211,6 +259,9 @@ func (m *meili) lookup(ctx context.Context, q string, limit int) ([3][]int64, er
 		}
 		ids[i] = make([]int64, 0, len(r.Hits))
 		for _, hit := range r.Hits {
+			if hit.ID <= 0 {
+				return ids, fmt.Errorf("invalid hit id")
+			}
 			ids[i] = append(ids[i], hit.ID)
 		}
 	}

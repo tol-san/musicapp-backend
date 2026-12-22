@@ -17,7 +17,15 @@ case "$*" in
 esac
 MOCK
 echo '#!/bin/bash
-[[ $FAIL != health ]] && echo ok' > "$tmp/curl"
+if [[ ${!#} == */ready ]]; then
+  case $FAIL in
+    readiness) echo 503 ;;
+    legacy) echo 404 ;;
+    *) echo 200 ;;
+  esac
+else
+  [[ $FAIL != health ]] && echo ok
+fi' > "$tmp/curl"
 echo '#!/bin/bash
 echo "$*" >> "$LOG"
 if [[ "$*" == *"cmp -s compose.yaml"* ]]; then
@@ -58,13 +66,14 @@ grep -qx 'push mrtol/musicapp-api:1.0.2' "$LOG"
 grep -qx 'push mrtol/musicapp-worker:1.0.2' "$LOG"
 grep -q ' musicapp-aws /opt/musicapp/deploy.sh 1.0.2 mrtol$' "$LOG"
 printf 'APP_VERSION=1.0.1\nDOCKERHUB_USERNAME=mrtol\n' > "$tmp/.env.production"
+echo 'MEILI_MASTER_KEY=' >> "$tmp/.env.production"
 echo 'SMTP_FROM=noreply@yourdomain.com' >> "$tmp/.env.production"
 : > "$LOG"
 if FAIL= "$tmp/deploy.sh" 1.0.2 > "$tmp/result" 2>&1; then exit 1; fi
 grep -q 'Replace SMTP_FROM' "$tmp/result"
 if grep -q ' pull ' "$LOG"; then exit 1; fi
 sed -i 's/@yourdomain.com/@music.example/' "$tmp/.env.production"
-for failure in pull backup migrate health; do
+for failure in pull backup migrate health readiness; do
   : > "$LOG"
   if FAIL=$failure "$tmp/deploy.sh" 1.0.2 >/dev/null 2>&1; then exit 1; fi
   grep -qx 'APP_VERSION=1.0.1' "$tmp/.env.production"
@@ -74,6 +83,11 @@ for failure in pull backup migrate health; do
 done
 FAIL= "$tmp/deploy.sh" 1.0.2
 grep -Eq "^MEILI_MASTER_KEY=[0-9a-f]{64}$" "$tmp/.env.production"
+[[ $(grep -c '^MEILI_MASTER_KEY=' "$tmp/.env.production") == 1 ]]
+FAIL=legacy "$tmp/deploy.sh" status >/dev/null
+first_key=$(grep '^MEILI_MASTER_KEY=' "$tmp/.env.production")
+FAIL= "$tmp/deploy.sh" 1.0.2 >/dev/null
+[[ $(grep '^MEILI_MASTER_KEY=' "$tmp/.env.production") == "$first_key" ]]
 grep -q "pull api worker meilisearch" "$LOG"
 grep -qx 'APP_VERSION=1.0.2' "$tmp/.env.production"
 printf 'APP_VERSION=mysql-v1\nDOCKERHUB_USERNAME=musicapp-local\n' > "$tmp/.env.production"

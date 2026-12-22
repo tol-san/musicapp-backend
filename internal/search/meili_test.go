@@ -24,8 +24,8 @@ func TestLookup(t *testing.T) {
 		}
 		var req struct {
 			Queries []struct {
-				IndexUID, Q string
-				Limit       int
+				IndexUID, Q   string
+				Limit, Offset int
 			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Queries) != 3 {
@@ -33,7 +33,7 @@ func TestLookup(t *testing.T) {
 			return
 		}
 		for i, q := range req.Queries {
-			if q.IndexUID != indexes[i].name || q.Q != "ស្នេហា" || q.Limit != 2 {
+			if q.IndexUID != indexes[i].name || q.Q != "ស្នេហា" || q.Limit != 2 || q.Offset != 5 {
 				t.Errorf("bad query %+v", q)
 			}
 		}
@@ -41,7 +41,7 @@ func TestLookup(t *testing.T) {
 	})
 
 	m := meili{url: "http://meilisearch:7700", client: http.Client{Transport: testTransport{handler}}, key: "test"}
-	got, err := m.lookup(t.Context(), "ស្នេហា", 2)
+	got, err := m.lookup(t.Context(), "ស្នេហា", 2, 5)
 	if err != nil || !reflect.DeepEqual(got, [3][]int64{{7, 3}, {}, {1}}) {
 		t.Fatalf("%v %v", got, err)
 	}
@@ -83,7 +83,7 @@ func TestLookupErrors(t *testing.T) {
 	for _, status := range []int{200, 503} {
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status); fmt.Fprint(w, `{"results":[]}`) })
 		m := meili{url: "http://meilisearch:7700", client: http.Client{Transport: testTransport{handler}}}
-		if _, err := m.lookup(t.Context(), "song", 5); err == nil {
+		if _, err := m.lookup(t.Context(), "song", 5, 0); err == nil {
 			t.Error("expected fallback on invalid response")
 		}
 
@@ -113,5 +113,16 @@ func TestEmptyIndexBootstrap(t *testing.T) {
 	m := meili{url: "http://meilisearch:7700", client: http.Client{Transport: testTransport{handler}}}
 	if err := m.reconcile(t.Context(), "albums", nil); err != nil || !created {
 		t.Fatalf("created=%v err=%v", created, err)
+	}
+}
+
+func TestRejectInvalidSearch(t *testing.T) {
+	h := NewHandler(NewService(nil))
+	for _, params := range []string{"q=a", "q=%ff%ff", "q=ab&q=cd", "q=ab&limit=0", "q=ab&limit=51", "q=ab&offset=-1", "q=ab&offset=999&limit=2", "q=ab&offset=1&offset=2"} {
+		w := httptest.NewRecorder()
+		h.search(w, httptest.NewRequest("GET", "/search?"+params, nil))
+		if w.Code != 400 {
+			t.Fatalf("%s: %d", params, w.Code)
+		}
 	}
 }

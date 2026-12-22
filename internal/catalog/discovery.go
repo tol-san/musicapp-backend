@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 
 	"musicapp/internal/platform/cache"
 	"musicapp/internal/platform/httpx"
@@ -39,33 +42,84 @@ func (s *Service) invalidate(ctx context.Context) {
 	}
 }
 
-// Cache only listener-independent rankings. Recheck visibility and likes on every read.
+type rankingCache struct {
+	pending                           sync.Map
+	hits, misses, shared, writeErrors atomic.Uint64
+}
+
+type rankingRead struct {
+	done chan struct{}
+	data json.RawMessage
+	err  error
+}
+
+func (s *Service) RankingStats() map[string]uint64 {
+	r := &s.rankings
+	return map[string]uint64{"hits": r.hits.Load(), "misses": r.misses.Load(), "coalesced": r.shared.Load(), "write_errors": r.writeErrors.Load()}
+}
+
+func (s *Service) rankingKey(ctx context.Context, name string) string {
+	if s.cache == nil {
+		return ""
+	}
+	client := s.cache.Client
+	prefix := s.cache.Prefix + "catalog:"
+	key := prefix + "version"
+	version, err := client.Get(ctx, key).Result()
+	if err == redis.Nil {
+		version = rand.Text()
+		var created bool
+		created, err = client.SetNX(ctx, key, version, 24*time.Hour).Result()
+		if err == nil && !created {
+			version, err = client.Get(ctx, key).Result()
+		}
+	}
+	if err != nil || version == "" {
+		return ""
+	}
+	return prefix + version + ":rank:" + name
+}
+
+// Only share listener-independent rankings within the same cache generation.
+// Every caller still checks publication and loads its own likes from MySQL.
 func (s *Service) ranking(ctx context.Context, name, query string, args ...any) (json.RawMessage, error) {
-	var key string
-	if s.cache != nil {
-		prefix := s.cache.Prefix + "catalog:"
-		client := s.cache.Client
-		version, err := client.Get(ctx, prefix+"version").Result()
-		if err != nil {
-			version = rand.Text()
-			if !client.SetNX(ctx, prefix+"version", version, 24*time.Hour).Val() {
-				version = ""
-			}
-		}
-		if version != "" {
-			key = prefix + version + ":rank:" + name
-			if data, err := client.Get(ctx, key).Bytes(); err == nil && json.Valid(data) {
-				return data, nil
-			}
+	key := s.rankingKey(ctx, name)
+	r := &s.rankings
+	if key != "" {
+		if data, err := s.cache.Client.Get(ctx, key).Bytes(); err == nil && len(data) > 0 && data[0] == '[' && json.Valid(data) {
+			r.hits.Add(1)
+			return data, nil
 		}
 	}
-	var data json.RawMessage
-	err := s.db.QueryRow(ctx, query, args...).Scan(&data)
-	// Do not hide the first play in a new market behind an empty cached chart.
-	if err == nil && key != "" && string(data) != "[]" {
-		s.cache.Client.Set(ctx, key, []byte(data), time.Minute)
+	r.misses.Add(1)
+	group := key
+	if group == "" {
+		group = "uncached:" + name
 	}
-	return data, err
+	call := &rankingRead{done: make(chan struct{})}
+	if other, loaded := r.pending.LoadOrStore(group, call); loaded {
+		r.shared.Add(1)
+		current := other.(*rankingRead)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-current.done:
+			if current.err == context.Canceled && ctx.Err() == nil {
+				return s.ranking(ctx, name, query, args...)
+			}
+			return current.data, current.err
+		}
+	}
+	defer close(call.done)
+	defer r.pending.Delete(group)
+	call.err = s.db.QueryRow(ctx, query, args...).Scan(&call.data)
+	// Empty charts must reflect the first qualifying play immediately.
+	if call.err == nil && key != "" && string(call.data) != "[]" {
+		if err := s.cache.Client.Set(ctx, key, []byte(call.data), time.Minute).Err(); err != nil {
+			r.writeErrors.Add(1)
+		}
+	}
+	return call.data, call.err
 }
 
 const chartItems = `SELECT JSON_MERGE_PRESERVE(` + trackinfo.Card + `,JSON_OBJECT('plays',ranked.plays))
