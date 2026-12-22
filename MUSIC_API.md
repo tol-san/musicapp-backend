@@ -201,7 +201,7 @@ Run `make migrate` through version 16. All routes require a bearer session. Brow
 | GET /moods | All moods as id and name pairs in alphabetical order. No pagination. |
 | GET /tracks/{id}/lyrics | Returns `track_id`, `updated_at`, plain `lyrics` and an ordered `lines` array. Missing lyrics and unpublished tracks return 404. |
 | GET /me/tracks/{id}/lyrics | Owner only. Returns the editable `lyrics` source with timestamps preserved, or an empty string for a track without lyrics. |
-| PUT /me/tracks/{id}/lyrics | Owner only. Save plain text or timed lyrics as `{"lyrics":"[00:02.50] First line\n[00:06.125] Second line"}`. Returns the track ID. Invalid input returns 400. |
+| PUT /me/tracks/{id}/lyrics | Owner only. Send UTF-8 file contents and an extension in `format`, e.g. `{"format":"txt","lyrics":"First line"}`. Legacy clients may omit the format for plain text or LRC, e.g. `{"lyrics":"[00:02.50] First line\n[00:06.125] Second line"}`. Returns the track ID. Invalid input returns 400. |
 | GET /tracks/{id}/similar | Other published tracks, ranked by shared artists (4 points each), genres (2), moods (1), and related artists (3 times stored similarity). Ties favor newer publications. An unavailable source returns 404. |
 | PUT /me/playback | Saves the current listener's position. Returns 204. |
 | GET /me/playback | Saved track_id, position_ms, shuffle_enabled, repeat_mode, updated_at and nested track. Returns 404 if unsaved or no longer playable. |
@@ -242,9 +242,11 @@ Personal and popular rankings use all-time qualified plays unless a time window 
 
 ### Timed lyrics
 
-The existing `track_lyrics.lyrics` column stores the source. No additional migration is needed. Use one LRC timestamp per line, in strictly increasing order, with optional fractional seconds (one to three digits). A timestamp without words marks an instrumental gap. The input limit is 128 KiB and 1,000 timed lines. Mixing timed and untimed lyrics, repeated timestamps, and invalid seconds are rejected. Existing plain lyrics remain available.
+Apply Goose migration `0002_lyric_timing.sql` before starting the updated API. Uploads retain their source in `track_lyrics.lyrics` and store parsed text and timing in `playback`. Existing rows without playback data still use the legacy reader. The owner GET returns `lyrics` and `format` (null for older rows).
 
-The listener API strips timestamps from `lyrics` and exposes each timed line as `{"start_ms":2500,"text":"First line"}` in `lines`. Times are absolute milliseconds from the beginning of the track. A line remains active until the next start time. Plain lyrics return an empty array.
+Send up to 128 KiB of UTF-8 and 1,000 timed lines. Supported formats are `txt` (literal text), `lrc` (one increasing timestamp per line), `srt`, `vtt` (WEBVTT header), and `ttml` (song-relative paragraph or span times using clock times or ms, s, m, h offsets). TTML frame and tick timing and relative time containers are unsupported. Start times must increase. For overlapping cues the most recently started line takes priority.
+
+Listeners receive plain `lyrics` and ordered `lines` such as `{"start_ms":2500,"end_ms":4100,"text":"First line"}`. Plain text returns an empty array. End times are optional. Without one the line remains active until the next start. Timed TTML spans also provide a `words` array with text and millisecond timing.
 
 ### Loading Home
 

@@ -176,12 +176,31 @@ func TestArtistStudio(t *testing.T) {
 		Lyrics string
 		Lines  []struct {
 			Start int `json:"start_ms"`
+			End   int `json:"end_ms"`
 			Text  string
 		}
 	}
 	check(json.Unmarshal([]byte(call(other, "GET", track+"/lyrics", "", 200)), &lyrics))
 	if lyrics.Lyrics != "First\nSecond" || len(lyrics.Lines) != 2 || lyrics.Lines[1].Start != 2125 || lyrics.Lines[1].Text != "Second" {
 		t.Fatal(lyrics)
+	}
+	for format, content := range map[string]string{
+		"srt":  "1\n00:00:01,500 --> 00:00:03,000\nHello",
+		"vtt":  "WEBVTT\n\n00:01.500 --> 00:03.000\nHello",
+		"ttml": `<tt><body><p begin="1.5s" end="3s">Hello</p></body></tt>`,
+	} {
+		payload, err := json.Marshal(map[string]string{"format": format, "lyrics": content})
+		check(err)
+		call(owner, "PUT", source, string(payload), 200)
+		var original struct{ Format, Lyrics string }
+		check(json.Unmarshal([]byte(call(owner, "GET", source, "", 200)), &original))
+		if original.Format != format || original.Lyrics != content {
+			t.Fatal(original)
+		}
+		check(json.Unmarshal([]byte(call(other, "GET", track+"/lyrics", "", 200)), &lyrics))
+		if lyrics.Lyrics != "Hello" || len(lyrics.Lines) != 1 || lyrics.Lines[0].Start != 1500 || lyrics.Lines[0].End != 3000 {
+			t.Fatal(lyrics)
+		}
 	}
 	if strings.Contains(call(other, "GET", track, "", 200), "scheduled_at") {
 		t.Fatal("listener received schedule")
