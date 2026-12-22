@@ -53,6 +53,8 @@ func (s *Service) Routes(r chi.Router) {
 	r.Patch("/tracks/{id}", s.editTrack)
 	r.Patch("/albums/{id}", s.editAlbum)
 	r.Delete("/albums/{id}", s.deleteAlbum)
+	r.Put("/me/avatar", s.uploadArtwork(listenerAvatar))
+	r.Delete("/me/avatar", s.removeAvatar)
 	r.Put("/me/artist/image", s.uploadArtwork(artistImage))
 	r.Put("/albums/{id}/cover", s.uploadArtwork(albumCover))
 	r.Put("/tracks/{id}/cover", s.uploadArtwork(trackCover))

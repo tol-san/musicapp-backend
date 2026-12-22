@@ -49,6 +49,7 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Use(h.RequireAuth)
 		r.Post("/auth/logout", h.logout)
 		r.Get("/me", h.me)
+		r.Patch("/me", h.editProfile)
 	})
 }
 
@@ -182,10 +183,6 @@ func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- User ----------
-
-func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
-	httpx.JSON(w, 200, UserFrom(r.Context()))
-}
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	if err := h.svc.Logout(r.Context(), bearer(r)); err != nil {

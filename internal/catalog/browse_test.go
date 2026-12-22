@@ -75,7 +75,7 @@ func TestListenerCatalog(t *testing.T) {
 		return id
 	}
 	artist := insert("INSERT INTO artists(name) VALUES('Example')")
-	album := insert("INSERT INTO albums(artist_id,title,cover_url,release_date) VALUES($1,'Debut','cover.jpg','2026-01-02')", artist)
+	album := insert("INSERT INTO albums(published_at,artist_id,title,cover_url,release_date) VALUES(now(6),$1,'Debut','cover.jpg','2026-01-02')", artist)
 	song := func(name, visibility string, no int) int64 {
 		id := insert(`INSERT INTO tracks(title,visibility,track_number,album_id,original_key,hls_manifest_key,
  status,duration_sec,published_at,language_code,is_explicit) VALUES($1,$2,$3,$4,$5,'manifest','ready',60,now(6),'km',false)`, name, visibility, no, album, rand.Text())

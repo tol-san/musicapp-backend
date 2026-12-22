@@ -77,7 +77,7 @@ const albumJSON = `JSON_OBJECT('id',al.id,'title',al.title,'cover_url',al.cover_
  'release_date',al.release_date,'artist_id',al.artist_id,'artist',` + artistJSON + `,
  'track_count',(SELECT count(*) FROM published_tracks p WHERE p.album_id=al.id))`
 const visibleAlbums = ` FROM albums al JOIN artists a ON a.id=al.artist_id
- WHERE EXISTS(SELECT 1 FROM published_tracks p WHERE p.album_id=al.id)`
+ WHERE al.published_at IS NOT NULL AND EXISTS(SELECT 1 FROM published_tracks p WHERE p.album_id=al.id)`
 
 func (s *Service) browseAlbums(w http.ResponseWriter, r *http.Request) {
 	s.albumList(w, r, nil)
@@ -152,6 +152,6 @@ func (s *Service) similar(w http.ResponseWriter, r *http.Request) {
 func (s *Service) TrackCard(ctx context.Context, viewer, track int64) (json.RawMessage, error) {
 	var data json.RawMessage
 	err := s.db.QueryRow(ctx, `SELECT `+studioCard+` FROM tracks t WHERE t.id=$2 AND t.removed_at IS NULL
- AND (t.owner_id=$1 OR EXISTS(SELECT 1 FROM published_tracks p WHERE p.id=t.id))`, viewer, track).Scan(&data)
+ AND t.owner_id=$1 UNION ALL SELECT `+trackinfo.Card+` FROM published_tracks t WHERE t.id=$2 AND NOT (t.owner_id <=> $1)`, viewer, track).Scan(&data)
 	return data, err
 }

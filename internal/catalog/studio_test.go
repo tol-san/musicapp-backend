@@ -27,7 +27,7 @@ func TestStudioValidation(t *testing.T) {
 		{"GET", "/me/analytics?days=7&days=1", ""},
 		{"PUT", "/tracks/1/schedule", `{"scheduled_at":"invalid"}`},
 		{"PUT", "/albums/1/schedule", `{"scheduled_at":null}`},
-		{"POST", "/albums/1/publish", `{"track_ids":[]}`},
+		{"POST", "/albums/1/publish", `{}`},
 		{"POST", "/albums/1/publish", `{"track_ids":[7,7]}`},
 		{"PUT", "/albums/1/order", `{"track_ids":[7,7]}`},
 		{"PUT", "/albums/1/order", `{"track_ids":[]}`},
@@ -156,6 +156,7 @@ func TestArtistStudio(t *testing.T) {
 	call(owner, "DELETE", album+"/schedule", "", 204)
 	scheduled(0)
 	call(owner, "PUT", album+"/schedule", future, 204)
+	exec("UPDATE albums SET scheduled_at=now(6)-INTERVAL 1 minute WHERE id=$1", al.ID)
 	exec("UPDATE tracks SET scheduled_at=now(6)-INTERVAL 1 minute WHERE album_id=$1", al.ID)
 	type result struct {
 		n   int64
@@ -293,5 +294,49 @@ func TestArtistStudio(t *testing.T) {
 	call(owner, "DELETE", album, "", 204)
 	if !strings.Contains(call(owner, "GET", remaining, "", 200), `"scheduled_at":null`) {
 		t.Fatal("album deletion left schedule")
+	}
+
+	// A published single must not reveal its draft album through any listener endpoint.
+	call(owner, "POST", remaining+"/publish", "", 200)
+	for _, scheduledRelease := range []bool{false, true} {
+		var draft catalog.Album
+		check(json.Unmarshal([]byte(call(owner, "POST", "/albums", `{"title":"Hidden Album","release_date":"2030-01-01"}`, 201)), &draft))
+		path := fmt.Sprintf("/albums/%d", draft.ID)
+		call(owner, "POST", path+"/publish", `{"track_ids":[]}`, 409)
+		call(owner, "PATCH", remaining, fmt.Sprintf(`{"album_id":%d,"track_number":1}`, draft.ID), 200)
+		call(other, "GET", path, "", 404)
+		if card := call(other, "GET", remaining, "", 200); !strings.Contains(card, `"album_id":null`) || strings.Contains(card, "Hidden Album") || strings.Contains(card, "2030-01-01") {
+			t.Fatal(card)
+		}
+		if own := call(owner, "GET", "/me"+path, "", 200); !strings.Contains(own, `"published_at":null`) || !strings.Contains(own, `"visibility":"public"`) {
+			t.Fatal(own)
+		}
+		call(owner, "PUT", path+"/schedule", future, 204)
+		call(other, "GET", path, "", 404)
+		call(owner, "DELETE", path+"/schedule", "", 204)
+		call(other, "GET", path, "", 404)
+		if scheduledRelease {
+			// An expired empty schedule must never publish a later addition.
+			call(owner, "PUT", path+"/schedule", future, 204)
+			call(owner, "PATCH", remaining, `{"album_id":null}`, 200)
+			exec("UPDATE albums SET scheduled_at=now(6)-INTERVAL 1 minute WHERE id=$1", draft.ID)
+			_, err := svc.PublishDue(ctx)
+			check(err)
+			call(owner, "PATCH", remaining, fmt.Sprintf(`{"album_id":%d}`, draft.ID), 200)
+			_, err = svc.PublishDue(ctx)
+			check(err)
+			call(other, "GET", path, "", 404)
+
+			call(owner, "PUT", path+"/schedule", future, 204)
+			exec("UPDATE albums SET scheduled_at=now(6)-INTERVAL 1 minute WHERE id=$1", draft.ID)
+			_, err = svc.PublishDue(ctx)
+			check(err)
+		} else {
+			call(owner, "POST", path+"/publish", `{"track_ids":[]}`, 204)
+		}
+		call(other, "GET", path, "", 200)
+		if card := call(other, "GET", remaining, "", 200); !strings.Contains(card, "Hidden Album") {
+			t.Fatal(card)
+		}
 	}
 }

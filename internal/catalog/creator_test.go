@@ -83,9 +83,10 @@ func TestCreator(t *testing.T) {
 	call(a, "PATCH", path, `{"title":"First","release_date":"2026-01-01"}`, 200)
 	var buf bytes.Buffer
 	check(png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 8, 8))))
+	call(a, "PUT", "/me/avatar", "bad", 415)
 	call(a, "PUT", "/me/artist/image", "bad", 415)
 	call(b, "PUT", path+"/cover", buf.String(), 404)
-	for _, route := range []string{"/me/artist/image", path + "/cover"} {
+	for _, route := range []string{"/me/artist/image", path + "/cover", "/me/avatar"} {
 		var result map[string]string
 		check(json.Unmarshal([]byte(call(a, "PUT", route, buf.String(), 200)), &result))
 		if len(result) != 1 {
@@ -98,6 +99,19 @@ func TestCreator(t *testing.T) {
 			_, err = jpeg.Decode(bytes.NewReader(data))
 			check(err)
 		}
+	}
+	var avatar, artistImage string
+	check(db.QueryRow(ctx, "SELECT u.avatar_url,a.image_url FROM users u JOIN artists a ON a.owner_id=u.id WHERE u.id=$1", uid).Scan(&avatar, &artistImage))
+	if avatar == "" || avatar == artistImage {
+		t.Fatal("listener and artist images must be separate")
+	}
+	call(b, "DELETE", "/me/avatar", "", 200)
+	call(a, "DELETE", "/me/avatar", "", 200)
+	call(a, "DELETE", "/me/avatar", "", 200)
+	var removed bool
+	check(db.QueryRow(ctx, "SELECT avatar_url IS NULL FROM users WHERE id=$1", uid).Scan(&removed))
+	if !removed || !strings.Contains(call(a, "GET", "/me/artist", "", 200), artistImage) {
+		t.Fatal("avatar removal affected artist profile")
 	}
 	for _, route := range []string{"/me/artist", "/me/albums", "/artists/" + fmt.Sprint(artist.ID)} {
 		if !strings.Contains(call(a, "GET", route, "", 200), "/artwork/") {

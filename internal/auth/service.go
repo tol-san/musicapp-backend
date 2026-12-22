@@ -33,6 +33,8 @@ type User struct {
 	ID          int64   `json:"id"`
 	Email       string  `json:"email"`
 	DisplayName *string `json:"display_name"`
+	Bio         string  `json:"bio"`
+	AvatarURL   *string `json:"avatar_url"`
 }
 
 type Service struct {
@@ -286,7 +288,7 @@ func (s *Service) loginTx(ctx context.Context, tx storedb.Tx, provider, provider
 	var u User
 	err = tx.WriteRow(ctx,
 		`UPDATE users SET last_login_at=now(6) WHERE id=$1
-		`, `SELECT id, email, display_name FROM users WHERE id=$1`, userID).Scan(&u.ID, &u.Email, &u.DisplayName)
+		`, `SELECT id,email,display_name,bio,avatar_url FROM users WHERE id=$1`, userID).Scan(&u.ID, &u.Email, &u.DisplayName, &u.Bio, &u.AvatarURL)
 	if err != nil {
 		return "", User{}, err
 	}

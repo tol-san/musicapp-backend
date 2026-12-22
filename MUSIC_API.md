@@ -10,6 +10,17 @@ make run-media
 
 The development media server is a separate process bound to loopback. Use a MySQL 8.4 database and the MySQL driver DSN from `.env.example`. For native Go processes set the host to your local MySQL address. Compose uses `mysql:3306`. Use `make migrate` with a schema administrator for initial trigger creation. FFmpeg and ffprobe must be on the worker's PATH. The existing authentication configuration still needs a working email provider or Google login.
 
+## Listener profile
+
+Apply Goose migration `0004_listener_profiles.sql` before deploying this API. These authenticated routes act only on the current listener. They do not create or change an artist. Creator Studio continues to use `/me/artist`.
+
+| Request | Contract |
+|---|---|
+| GET /me | Returns `id`, `email`, nullable `display_name`, `bio` and nullable `avatar_url`. Sign-in responses include the same fields in `user`. |
+| PATCH /me | Send one or both of `display_name` (1–100 characters, single line) and `bio` (up to 500 characters). An empty bio clears it. Returns the updated listener. |
+| PUT /me/avatar | Send raw JPEG or PNG bytes up to 5 MiB, 4096 pixels per side and 8 megapixels. Returns the new `avatar_url`. Images are re-encoded as JPEG and served by the configured media CDN. |
+| DELETE /me/avatar | Clears the photo and returns `{"avatar_url":null}`. Repeating the request is safe. |
+
 ## Client flow
 
 Send `Authorization: Bearer <session>` only to the Go API. Send JSON to the API and raw file bytes to storage.
@@ -173,13 +184,15 @@ Run `make migrate` through version 16 before starting the upgraded API. Upgrade 
 
 | Route | Behavior |
 |---|---|
-| GET /me/albums/{id} | Owner view including all active tracks in order, even private and processing tracks. Owner track responses here, in /me/tracks and in /tracks/{id} include nullable `scheduled_at`. |
+| GET /me/albums/{id} | Album timestamps `published_at` and `scheduled_at` are nullable. Both null means Draft. Includes all active tracks in order, even private and processing tracks. Owner track responses here, in /me/tracks and in /tracks/{id} include nullable `scheduled_at`. |
 | PUT /albums/{id}/order | Send `{"track_ids":[42,19]}` with every nonremoved track exactly once, up to 9999. Assigns consecutive numbers starting at 1 atomically. Duplicate or invalid IDs return 400. A mismatched set returns 409. |
 | PUT /tracks/{id}/schedule | Send `{"scheduled_at":"2030-06-01T18:00:00+07:00"}` with a future RFC3339 time. Replaces a pending schedule. Requires a private, ready track with confirmed rights. |
-| POST /albums/{id}/publish | Send `{"track_ids":[42,19]}` with exactly the current private tracks. Publishes them together and clears their schedules (204). Already public tracks are unchanged. A stale selection or any track without ready audio and confirmed rights returns 409 without publishing anything. |
-| PUT /albums/{id}/schedule | Same body. Schedules all current private tracks together, replacing their individual schedules. Already public singles are unchanged. An empty private selection or any ineligible track returns 409 without changing the batch. Later additions require explicit scheduling. |
+| POST /albums/{id}/publish | Send `{"track_ids":[42,19]}` with exactly the current private tracks. Use `{"track_ids":[]}` for an album containing only public singles. Publishes the album and private tracks together and clears their schedules (204). Already public tracks are unchanged. A stale selection or any track without ready audio and confirmed rights returns 409 without publishing anything. |
+| PUT /albums/{id}/schedule | Send a future `scheduled_at` as for a track. Schedules the album and all current private tracks together, replacing their individual schedules. Already public singles are unchanged. An empty album or any ineligible track returns 409 without changing the batch. Later additions require explicit scheduling. |
 | DELETE /tracks/{id}/schedule | Clear the pending time. An already public song stays public. |
 | DELETE /albums/{id}/schedule | Clear all pending times on the album, including individual schedules. |
+
+Apply Goose migration `0003_album_releases.sql` before deploying the API. It preserves previously visible albums. New albums start as drafts. Adding a public single leaves it playable without displaying the album until the album is released. Existing individual track schedules do not publish a draft album.
 
 Successful order and schedule writes return 204. Refresh the owner view after a write. Manual publish, unpublish, removal, changing a track’s album and deleting the album clear affected schedules. Changing artwork, titles, track numbers or the display-only release date preserves them. Scheduled tracks remain private until the publication transaction commits. `published_at` records publication time.
 
@@ -192,10 +205,10 @@ Run `make migrate` through version 16. All routes require a bearer session. Brow
 | Method and path | Response |
 |---|---|
 | GET /tracks | Published tracks, newest publication first. Same ordering as /tracks/new-releases. |
-| GET /albums | Albums with published tracks, newest release date first, undated albums last. Includes artist and public track_count. |
+| GET /albums | Published albums with published tracks, newest release date first, undated albums last. Includes artist and public track_count. |
 | GET /albums/{id} | Album with its full published tracks array, ordered by track_number then ID. An empty or hidden album returns 404. |
 | GET /artists | Artists credited on published tracks, sorted by name. |
-| GET /artists/{id}/albums | Albums belonging to this artist with at least one published track. |
+| GET /artists/{id}/albums | Published albums belonging to this artist with at least one published track. |
 | GET /artists/{id}/top-tracks | Main and featured tracks ranked by all-time qualified plays, then most recent publication. Includes plays. |
 | GET /genres | All genres as id and name pairs in alphabetical order. No pagination. |
 | GET /moods | All moods as id and name pairs in alphabetical order. No pagination. |

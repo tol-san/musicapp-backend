@@ -31,6 +31,8 @@ func (s *Service) releaseRoutes(r chi.Router) {
 func (s *Service) studioAlbum(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	s.one(w, r, `SELECT JSON_OBJECT('id',al.id,'title',al.title,'release_date',al.release_date,
+ 'published_at',DATE_FORMAT(al.published_at,'%Y-%m-%dT%H:%i:%s.%fZ'),
+ 'scheduled_at',DATE_FORMAT(al.scheduled_at,'%Y-%m-%dT%H:%i:%s.%fZ'),
  'cover_url',al.cover_url,'tracks',coalesce((SELECT CAST(CONCAT('[',GROUP_CONCAT(`+studioCard+` ORDER BY t.track_number IS NULL,t.track_number,t.id),']') AS JSON)
  FROM tracks t WHERE t.album_id=al.id AND t.owner_id=$1 AND t.removed_at IS NULL),JSON_ARRAY()))
  FROM albums al JOIN artists a ON a.id=al.artist_id WHERE a.owner_id=$1 AND al.id=$2`, uid(r), id(r))
@@ -114,7 +116,7 @@ func (s *Service) release(album bool) http.HandlerFunc {
 			var body struct {
 				IDs []int64 `json:"track_ids"`
 			}
-			if !decodePatch(r, &body) || len(body.IDs) == 0 || len(body.IDs) > 9999 {
+			if !decodePatch(r, &body) || body.IDs == nil || len(body.IDs) > 9999 {
 				httpx.Error(w, 400, "provide the private track IDs")
 				return
 			}
@@ -141,16 +143,17 @@ func (s *Service) release(album bool) http.HandlerFunc {
 				if err := lockAlbum(ctx, tx, owner, target); err != nil {
 					return err
 				}
-				filter = "album_id=$2 AND visibility='private'"
+				filter = "album_id=$2"
 			}
-			rows, err := tx.Query(ctx, `SELECT id, visibility='private' AND status='ready' AND rights_confirmed_at IS NOT NULL
+			rows, err := tx.Query(ctx, `SELECT id, visibility='private', status='ready' AND rights_confirmed_at IS NOT NULL
      FROM tracks WHERE owner_id=$1 AND removed_at IS NULL AND `+filter+` ORDER BY id FOR UPDATE`, owner, target)
 			if err != nil {
 				return err
 			}
 			type candidate struct {
-				ID    int64
-				Ready bool
+				ID      int64
+				Private bool
+				Ready   bool
 			}
 			tracks, err := storedb.CollectRows(rows, storedb.RowToStructByPos[candidate])
 			if err != nil {
@@ -159,14 +162,17 @@ func (s *Service) release(album bool) http.HandlerFunc {
 			if !album && len(tracks) == 0 {
 				return storedb.ErrNoRows
 			}
-			if in.At != nil && len(tracks) == 0 {
+			if (publish || in.At != nil) && len(tracks) == 0 {
 				return errSchedule
-			}
-			if publish && len(expected) != len(tracks) {
-				return errChanged
 			}
 			ids := make([]int64, 0, len(tracks))
 			for _, t := range tracks {
+				if album && !t.Private {
+					continue
+				}
+				if !t.Private && in.At != nil {
+					return errSchedule
+				}
 				if publish && !expected[t.ID] {
 					return errChanged
 				}
@@ -174,6 +180,23 @@ func (s *Service) release(album bool) http.HandlerFunc {
 					return errSchedule
 				}
 				ids = append(ids, t.ID)
+			}
+			if publish && len(expected) != len(ids) {
+				return errChanged
+			}
+			if album {
+				if publish {
+					_, err = tx.Exec(ctx, `UPDATE albums SET published_at=COALESCE(published_at,now(6)),scheduled_at=NULL WHERE id=$1`, target)
+				} else {
+					var tag storedb.Result
+					tag, err = tx.Exec(ctx, `UPDATE albums SET scheduled_at=$1 WHERE id=$2 AND ($1 IS NULL OR $1>now(6))`, in.At, target)
+					if err == nil && tag.RowsAffected() != 1 {
+						return errTime
+					}
+				}
+				if err != nil || len(ids) == 0 {
+					return err
+				}
 			}
 			if publish {
 				tag, err := tx.Exec(ctx, `UPDATE tracks SET visibility='public',published_at=now(6),scheduled_at=NULL
@@ -210,11 +233,38 @@ func (s *Service) release(album bool) http.HandlerFunc {
 // Lock in the same order as album edits. Concurrent API replicas recheck the
 // due predicates after waiting, so a release is never published twice.
 func (s *Service) PublishDue(ctx context.Context) (int64, error) {
-	tag, err := s.db.Exec(ctx, `UPDATE tracks SET visibility='public',published_at=now(6),scheduled_at=NULL WHERE scheduled_at<=now(6) AND visibility='private' AND status='ready' AND rights_confirmed_at IS NOT NULL AND removed_at IS NULL ORDER BY id`)
-	if err == nil && tag.RowsAffected() > 0 {
+	var count int64
+	var changed bool
+	err := storedb.BeginFunc(ctx, s.db, func(tx storedb.Tx) error {
+		// Use one cutoff so a scheduled track cannot go live a tick before its album.
+		var cutoff time.Time
+		if err := tx.QueryRow(ctx, "SELECT now(6)").Scan(&cutoff); err != nil {
+			return err
+		}
+		albums, err := tx.Exec(ctx, `UPDATE albums a SET a.published_at=CASE
+            WHEN a.published_at IS NULL AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=a.id
+            AND t.removed_at IS NULL AND t.status='ready' AND ((t.visibility='public' AND t.published_at IS NOT NULL)
+            OR (t.scheduled_at <= $1 AND t.rights_confirmed_at IS NOT NULL)))
+            THEN $1 ELSE a.published_at END, a.scheduled_at=NULL
+            WHERE a.scheduled_at <= $1`, cutoff)
+		if err != nil {
+			return err
+		}
+		tracks, err := tx.Exec(ctx, `UPDATE tracks SET visibility='public',published_at=$1,scheduled_at=NULL WHERE scheduled_at<=$1 AND visibility='private' AND status='ready' AND rights_confirmed_at IS NOT NULL AND removed_at IS NULL ORDER BY id`, cutoff)
+		if err != nil {
+			return err
+		}
+		count = tracks.RowsAffected()
+		changed = albums.RowsAffected() > 0 || count > 0
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if changed {
 		s.invalidate(ctx)
 	}
-	return tag.RowsAffected(), err
+	return count, nil
 }
 
 func (s *Service) RunReleases(ctx context.Context) {

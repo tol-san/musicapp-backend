@@ -87,7 +87,7 @@ func TestHomeFeed(t *testing.T) {
 	request(me, "/genres/0/tracks", "", 404)
 	request(me, "/moods/0/tracks", "", 404)
 	exec("INSERT INTO artists(id,name) VALUES(10,'Band'),(11,'Solo'),(12,'Following')")
-	exec("INSERT INTO albums(id,artist_id,title) VALUES(20,10,'First'),(21,11,'Second')")
+	exec("INSERT INTO albums(id,artist_id,title,published_at) VALUES(20,10,'First',now(6)),(21,11,'Second',now(6))")
 	exec(`INSERT INTO tracks(id,album_id,title,original_key,status,visibility,published_at,duration_sec,hls_manifest_key,country_code) VALUES
  (30,20,'One','a','ready','public',now(6),60,'a','US'),
  (31,21,'Two','b','ready','public',now(6),60,'b','KH'),

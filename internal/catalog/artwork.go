@@ -79,6 +79,7 @@ type artworkTarget int
 
 const (
 	artistImage artworkTarget = iota
+	listenerAvatar
 	albumCover
 	trackCover
 )
@@ -98,6 +99,10 @@ func (s *Service) uploadArtwork(target artworkTarget) http.HandlerFunc {
 		field := "image_url"
 		args := []any{uid(r)}
 		switch target {
+		case listenerAvatar:
+			lookup = "SELECT avatar_url FROM users WHERE id=$1"
+			update = "UPDATE users SET avatar_url=$1 WHERE id=$2"
+			field = "avatar_url"
 		case albumCover:
 			lookup = "SELECT cover_url FROM albums WHERE artist_id=(SELECT id FROM artists WHERE owner_id=$1) AND id=$2"
 			update = "UPDATE albums SET cover_url=$1 WHERE artist_id=(SELECT id FROM artists WHERE owner_id=$2) AND id=$3"
@@ -141,8 +146,34 @@ func (s *Service) uploadArtwork(target artworkTarget) http.HandlerFunc {
 			respond(w, 0, nil, err)
 			return
 		}
-		s.invalidate(ctx)
+		if target != listenerAvatar {
+			s.invalidate(ctx)
+		}
 		s.art.discard(ctx, old)
 		httpx.JSON(w, 200, map[string]string{field: url})
 	}
+}
+
+func (s *Service) removeAvatar(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var old *string
+	err := storedb.BeginFunc(ctx, s.db, func(tx storedb.Tx) error {
+		if err := tx.QueryRow(ctx, "SELECT avatar_url FROM users WHERE id=$1 FOR UPDATE", uid(r)).Scan(&old); err != nil {
+			return err
+		}
+		if old == nil {
+			return nil
+		}
+		if s.art == nil {
+			return errors.New("artwork storage unavailable")
+		}
+		_, err := tx.Exec(ctx, "UPDATE users SET avatar_url=NULL WHERE id=$1", uid(r))
+		return err
+	})
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	s.art.discard(ctx, old)
+	httpx.JSON(w, 200, map[string]any{"avatar_url": nil})
 }

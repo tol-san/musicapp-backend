@@ -92,7 +92,7 @@ func (s *Service) Search(ctx context.Context, q string, limit int) (Results, err
 	al, err := s.db.Query(ctx, `
 		SELECT al.id, al.title, ar.name, al.cover_url
 		FROM albums al JOIN artists ar ON ar.id = al.artist_id
-		WHERE (al.title COLLATE utf8mb4_0900_as_ci LIKE $2) AND (ar.owner_id IS NULL OR EXISTS (SELECT 1 FROM published_tracks WHERE album_id=al.id))
+		WHERE al.published_at IS NOT NULL AND (al.title COLLATE utf8mb4_0900_as_ci LIKE $2) AND (ar.owner_id IS NULL OR EXISTS (SELECT 1 FROM published_tracks WHERE album_id=al.id))
 		ORDER BY (LOCATE(LOWER($1),LOWER(al.title))=1) DESC, al.id LIMIT $3`, q, like, limit)
 	if err != nil {
 		return res, err

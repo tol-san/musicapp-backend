@@ -54,8 +54,8 @@ func (h *Handler) finishSignup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		err = tx.WriteRow(ctx, `INSERT INTO users(email,display_name,email_verified_at,password_hash,news_opt_in,sharing_opt_in,last_login_at)
- VALUES ($1,$2,now(6),$3,$4,$5,now(6))`, `SELECT id,email,display_name FROM users WHERE id=LAST_INSERT_ID()`,
-			email, strings.TrimSpace(in.Name), string(hash), in.News, in.Sharing).Scan(&user.ID, &user.Email, &user.DisplayName)
+ VALUES ($1,$2,now(6),$3,$4,$5,now(6))`, `SELECT id,email,display_name,bio,avatar_url FROM users WHERE id=LAST_INSERT_ID()`,
+			email, strings.TrimSpace(in.Name), string(hash), in.News, in.Sharing).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Bio, &user.AvatarURL)
 		if storedb.Duplicate(err) {
 			httpx.Error(w, http.StatusConflict, ErrEmailTaken.Error())
 			return

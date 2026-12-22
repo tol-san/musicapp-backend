@@ -97,6 +97,31 @@ func TestSignup(t *testing.T) {
 	if err != nil || user.Email != email || *user.DisplayName != "Tol" {
 		t.Fatal("invalid signup session", err)
 	}
+	profile := func(method, body string, status int) User {
+		t.Helper()
+		req := httptest.NewRequest(method, "/me", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+result["token"].(string))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("profile returned %d, want %d", rec.Code, status)
+		}
+		var u User
+		if status == 200 {
+			if err := json.Unmarshal(rec.Body.Bytes(), &u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return u
+	}
+	profile("PATCH", `{"email":"new@example.org"}`, 400)
+	profile("PATCH", `{"display_name":"  Jay  ","bio":"Music"}`, 200)
+	if u := profile("GET", "", 200); u.ID != user.ID || u.Email != email || *u.DisplayName != "Jay" || u.Bio != "Music" || u.AvatarURL != nil {
+		t.Fatal("stale or incorrect listener profile")
+	}
+	if u := profile("PATCH", `{"bio":""}`, 200); u.Bio != "" || *u.DisplayName != "Jay" {
+		t.Fatal("partial update failed")
+	}
 	var hash string
 	var news, sharing bool
 	if err := db.QueryRow(ctx, "SELECT password_hash,news_opt_in,sharing_opt_in FROM users WHERE id=$1", user.ID).Scan(&hash, &news, &sharing); err != nil {

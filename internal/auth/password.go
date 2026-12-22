@@ -47,7 +47,7 @@ func (s *Service) loginPassword(ctx context.Context, email, password, ua string)
  login_attempts=CASE WHEN login_window > now(6)-INTERVAL 15 minute THEN least(login_attempts+1,11) ELSE 1 END,
  login_window=CASE WHEN login_window > now(6)-INTERVAL 15 minute THEN login_window ELSE now(6) END
  WHERE email=$1 AND password_hash IS NOT NULL
-`, `SELECT id,email,display_name,password_hash,login_attempts FROM users WHERE email=$1`, email).Scan(&user.ID, &user.Email, &user.DisplayName, &hash, &attempts)
+`, `SELECT id,email,display_name,bio,avatar_url,password_hash,login_attempts FROM users WHERE email=$1`, email).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Bio, &user.AvatarURL, &hash, &attempts)
 	if errors.Is(err, storedb.ErrNoRows) {
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return "", User{}, ErrUnauthorized
@@ -143,7 +143,7 @@ func (s *Service) changePassword(ctx context.Context, tx storedb.Tx, email, pass
 	}
 	var user User
 	err = tx.WriteRow(ctx, `UPDATE users SET password_hash=$2, login_attempts=0, last_login_at=now(6)
- WHERE email=$1 AND password_hash IS NOT NULL`, `SELECT id,email,display_name FROM users WHERE email=$1`, email, string(hash)).Scan(&user.ID, &user.Email, &user.DisplayName)
+ WHERE email=$1 AND password_hash IS NOT NULL`, `SELECT id,email,display_name,bio,avatar_url FROM users WHERE email=$1`, email, string(hash)).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Bio, &user.AvatarURL)
 	if err != nil {
 		return "", User{}, err
 	}
