@@ -57,6 +57,14 @@ grep -q ' musicapp-aws /opt/musicapp/deploy.sh status$' "$LOG"
 make vm-status >/dev/null
 grep -q ' musicapp-aws /opt/musicapp/deploy.sh status$' "$LOG"
 : > "$LOG"
+for target in "vm logs" "vm-logs"; do
+  read -ra args <<< "$target"
+  make "${args[@]}" >/dev/null
+  [[ $(wc -l < "$LOG") == 1 ]]
+  grep -Fq ' musicapp-aws cd /opt/musicapp && docker compose --env-file .env.production logs --tail=100 api worker meilisearch' "$LOG"
+  : > "$LOG"
+done
+make -n logs | grep -Fq 'deploy/compose.yaml logs --tail=100 api worker migrate'
 if make deploy VERSION=latest >/dev/null 2>&1; then exit 1; fi
 echo stale > "$tmp/stale.yaml"
 if REMOTE_COMPOSE="$tmp/stale.yaml" make deploy VERSION=1.0.2 >/dev/null 2>&1; then exit 1; fi
@@ -65,6 +73,18 @@ make release VERSION=1.0.2 >/dev/null
 grep -qx 'push mrtol/musicapp-api:1.0.2' "$LOG"
 grep -qx 'push mrtol/musicapp-worker:1.0.2' "$LOG"
 grep -q ' musicapp-aws /opt/musicapp/deploy.sh 1.0.2 mrtol$' "$LOG"
+: > "$LOG"
+if make redeploy VERSION=latest >/dev/null 2>&1; then exit 1; fi
+[[ ! -s $LOG ]]
+if REMOTE_COMPOSE="$tmp/stale.yaml" make redeploy VERSION=2.2.0 >/dev/null 2>&1; then exit 1; fi
+[[ $(wc -l < "$LOG") == 1 ]]
+: > "$LOG"
+make redeploy VERSION=2.2.0 >/dev/null
+grep -qx 'push mrtol/musicapp-api:2.2.0' "$LOG"
+grep -qx 'push mrtol/musicapp-worker:2.2.0' "$LOG"
+grep -Fq 'chmod 750' "$LOG"
+grep -q ' musicapp-aws /opt/musicapp/deploy.sh 2.2.0 mrtol$' "$LOG"
+tail -1 "$LOG" | grep -q ' musicapp-aws /opt/musicapp/deploy.sh status$'
 printf 'APP_VERSION=1.0.1\nDOCKERHUB_USERNAME=mrtol\n' > "$tmp/.env.production"
 echo 'MEILI_MASTER_KEY=' >> "$tmp/.env.production"
 echo 'SMTP_FROM=noreply@yourdomain.com' >> "$tmp/.env.production"
